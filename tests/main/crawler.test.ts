@@ -36,6 +36,14 @@ import { SiteCrawler } from '../../src/main/crawler';
  * Content-Type, a 301 to another image (/files/moved.png), and a video.
  * /odd-responses links to: HTML with no Content-Type, a 419 with its own reason phrase, a 407 from the site itself,
  * and a page nested deep enough to crash Chromium's renderer.
+ * URL identity: /slash links to /slash/ (a different page), /utm to /utm/target with and without utm_ parameters.
+ * Redirect edge cases: /to-other-host 301 -> localhost (another host), /no-location 301 without a Location (with a
+ * body), /not-modified 304, /redirect-cookie 302 that sets a cookie, /self-refresh (5 s, to itself: a reload) and
+ * /self-refresh-now (0 s, to itself: a loop).
+ * Bytes as served: /latin1 (ISO-8859-1) and /bom (UTF-8 with a byte order mark).
+ * Rendering: /delayed (a timer and a fetch add content and links after load), /delayed-redirect (location change
+ * after 1 s), /iframe (its frame's content isn't the page's), /robots-script (a script robots.txt blocks would add an
+ * H1), /noindex-removed (JavaScript removes a served noindex), /xhtml-bad (XHTML that isn't well-formed XML).
  */
 const html = (body: string, head = '') => `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
 const links = (...paths: string[]) => paths.map((p) => `<a href="${p}">${p}</a>`).join('\n');
@@ -68,6 +76,10 @@ const WEIGHT_CSS = `body { color: #333; }\n${'/* padding */\n'.repeat(100)}`;
 const WEIGHT_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 // An MP4 header and padding: Chromium's media player opens it but never finishes the response.
 const VIDEO = Buffer.concat([Buffer.from('\x00\x00\x00\x18ftypmp42', 'latin1'), Buffer.alloc(1012)]);
+
+// Bodies whose bytes differ from their text re-encoded as UTF-8.
+const LATIN1_BODY = Buffer.from(html('<p>Caf\xe9 cr\xe8me</p>', '<title>Caf\xe9</title>'), 'latin1');
+const BOM_BODY = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(html('<p>Byte order mark</p>', '<title>BOM</title>'))]);
 
 const ARTICLE = Array.from({ length: 200 }, (_, i) => `This is sentence ${i} of the article.`).join(' ');
 const OTHER_ARTICLE = Array.from({ length: 200 }, (_, i) => `Another text, paragraph ${i * 3} here.`).join(' ');
@@ -186,6 +198,70 @@ const routes: Record<string, Route> = {
     },
     '/proxy-auth': page('<p>Auth</p>', '', 407),
     '/nested': page(`${'<div>'.repeat(300)}<p>Deep</p>${'</div>'.repeat(300)}`, '<title>Nested</title>'),
+
+    '/slash': page(links('/slash/', '/slash'), '<title>Without slash</title>'),
+    '/slash/': page('<p>with slash</p>', '<title>With slash</title>'),
+    '/utm': page(links('/utm/target', '/utm/target?utm_source=news&utm_medium=email'), '<title>UTM</title>'),
+    '/utm/target': page('<p>target</p>', '<title>UTM target</title>'),
+
+    '/edge-redirects': page(links('/to-other-host', '/no-location', '/not-modified', '/redirect-cookie', '/self-refresh', '/self-refresh-now'), '<title>Edge redirects</title>'),
+    '/to-other-host': (_req, res) => {
+        res.writeHead(301, { location: `http://localhost:${port}/c` });
+        res.end();
+    },
+    '/no-location': (_req, res) => {
+        res.writeHead(301, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(html(links('/from-no-location'), '<title>301 Moved</title>'));
+    },
+    '/from-no-location': page('<p>should never be crawled</p>'),
+    '/not-modified': (_req, res) => {
+        res.writeHead(304);
+        res.end();
+    },
+    '/redirect-cookie': (_req, res) => {
+        res.writeHead(302, { location: '/c', 'set-cookie': 'session=abc123; Path=/; HttpOnly' });
+        res.end();
+    },
+    '/self-refresh': page('<p>reloads</p>', `<title>Self refresh</title><meta http-equiv="refresh" content="5; url=/self-refresh">`),
+    '/self-refresh-now': page('<p>loops</p>', `<title>Self refresh now</title><meta http-equiv="refresh" content="0; url=/self-refresh-now">`),
+
+    '/latin1': (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=iso-8859-1' });
+        res.end(LATIN1_BODY);
+    },
+    '/bom': (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(BOM_BODY);
+    },
+
+    '/delayed': page(
+        `<div id="root">Unrendered</div>
+        <script>
+            setTimeout(() => {
+                document.title = 'Rendered later';
+                document.getElementById('root').innerHTML = '<a href="/c">later link</a>';
+            }, 800);
+            fetch('/ajax-data').then((r) => r.text()).then((href) => document.body.insertAdjacentHTML('beforeend', '<a href="' + href + '">ajax</a>'));
+        </script>`,
+        '<title>Unrendered</title>',
+    ),
+    '/ajax-data': (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('/a');
+    },
+    '/delayed-redirect': page('<p>moving soon</p><script>setTimeout(() => { location.href = "/c"; }, 1000);</script>', '<title>Delayed redirect</title>'),
+    '/iframe': page('<h1>Outer</h1><iframe src="/iframe/inner"></iframe>', '<title>Iframe</title>'),
+    '/iframe/inner': page(`<h1>Inner</h1>${links('/c')}<p>${'Inner words. '.repeat(20)}</p>`, '<title>Inner</title>'),
+    '/robots-script': page('<h1>Main</h1><script src="/private/add.js"></script>', '<title>Robots script</title>'),
+    '/private/add.js': (_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/javascript' });
+        res.end('document.body.insertAdjacentHTML("beforeend", "<h1>Injected</h1>");');
+    },
+    '/noindex-removed': page('<p>x</p><script>document.querySelector(\'meta[name="robots"]\').remove();</script>', '<title>Noindex removed</title><meta name="robots" content="noindex">'),
+    '/xhtml-bad': (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/xhtml+xml' });
+        res.end('<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Bad XHTML</title></head><body><p>Unclosed<br></body></html>');
+    },
 
     // Response-level fields: headers the crawler reports, and a fixed body for size and hash.
     '/docs/guide/page': (_req, res) => {
@@ -351,7 +427,47 @@ describe('SiteCrawler (fast HTML mode)', () => {
 
     it('reports a redirect loop as a redirect, not an error', async () => {
         const { byPath } = await crawl('/loop');
-        expect(byPath.get('/loop')).toMatchObject({ status: 302, redirectUrl: `${origin}/loop`, redirectType: 'HTTP Redirect', error: null });
+        expect(byPath.get('/loop')).toMatchObject({ status: 302, redirectUrl: `${origin}/loop`, redirectType: 'HTTP Redirect', httpVersion: '1.1', error: null });
+    });
+
+    it('keeps URLs apart that differ only by a trailing slash or utm_ parameters', async () => {
+        const slash = await crawl('/slash');
+        expect(slash.rows.map((r) => r.url).sort()).toEqual([`${origin}/slash`, `${origin}/slash/`]);
+        expect(slash.byPath.get('/slash/')).toMatchObject({ title: 'With slash', depth: 1 });
+        const utm = await crawl('/utm');
+        expect(utm.rows.map((r) => r.url).sort()).toEqual([`${origin}/utm`, `${origin}/utm/target`, `${origin}/utm/target?utm_source=news&utm_medium=email`]);
+    });
+
+    it('reports redirect edge cases: another host, no Location, 304, cookies, and refreshes to the page itself', async () => {
+        const { byPath, paths } = await crawl('/edge-redirects');
+        // The target is on another host: the redirect is still a row, and the target isn't crawled.
+        expect(byPath.get('/to-other-host')).toMatchObject({ status: 301, redirectUrl: `http://localhost:${port}/c`, redirectType: 'HTTP Redirect', error: null });
+        expect(requested.filter((p) => p === '/c')).toHaveLength(1);
+        // A 3xx without a Location isn't a redirect, and like any non-2xx page its content isn't analysed.
+        expect(byPath.get('/no-location')).toMatchObject({ status: 301, redirectUrl: null, redirectType: '', indexabilityReason: 'Status 301', title: '', error: null });
+        expect(paths).not.toContain('/from-no-location');
+        expect(byPath.get('/not-modified')).toMatchObject({ status: 304, redirectUrl: null, indexabilityReason: 'Status 304', error: null });
+        expect(byPath.get('/redirect-cookie')).toMatchObject({ status: 302, redirectUrl: `${origin}/c`, cookies: 'session' });
+        // A delayed refresh to itself just reloads the page; an immediate one loops, so it's a redirect (to itself).
+        expect(byPath.get('/self-refresh')).toMatchObject({ redirectUrl: null, redirectType: '', indexable: true });
+        expect(byPath.get('/self-refresh-now')).toMatchObject({
+            redirectUrl: `${origin}/self-refresh-now`,
+            redirectType: 'Meta Refresh Redirect',
+            indexable: false,
+            indexabilityReason: 'Redirected',
+        });
+    });
+
+    it('reports the size and hash of the bytes as served, decoding the text by its charset', async () => {
+        const latin1 = await crawl('/latin1', { maxDepth: 0 });
+        expect(latin1.byPath.get('/latin1')).toMatchObject({
+            sizeBytes: LATIN1_BODY.length,
+            hash: createHash('md5').update(LATIN1_BODY).digest('hex'),
+            title: 'Café',
+            wordCount: 2,
+        });
+        const bom = await crawl('/bom', { maxDepth: 0 });
+        expect(bom.byPath.get('/bom')).toMatchObject({ sizeBytes: BOM_BODY.length, title: 'BOM' });
     });
 
     it.each([
@@ -747,7 +863,53 @@ describe('SiteCrawler (Render JavaScript mode)', () => {
 
     it('reports a redirect loop as a redirect in browser mode too', async () => {
         const { byPath } = await crawl('/loop', { renderJs: true });
-        expect(byPath.get('/loop')).toMatchObject({ status: 302, redirectUrl: `${origin}/loop`, redirectType: 'HTTP Redirect', error: null });
+        expect(byPath.get('/loop')).toMatchObject({ status: 302, redirectUrl: `${origin}/loop`, redirectType: 'HTTP Redirect', httpVersion: '1.1', error: null });
+    });
+
+    it('reports redirect edge cases in browser mode too', async () => {
+        const { byPath, paths } = await crawl('/edge-redirects', { renderJs: true });
+        expect(byPath.get('/to-other-host')).toMatchObject({ status: 301, redirectUrl: `http://localhost:${port}/c`, redirectType: 'HTTP Redirect', error: null });
+        expect(byPath.get('/no-location')).toMatchObject({ status: 301, redirectUrl: null, indexabilityReason: 'Status 301', title: '', error: null });
+        expect(paths).not.toContain('/from-no-location');
+        expect(byPath.get('/not-modified')).toMatchObject({ status: 304, indexabilityReason: 'Status 304', error: null });
+        expect(byPath.get('/redirect-cookie')).toMatchObject({ status: 302, cookies: 'session' });
+        expect(byPath.get('/self-refresh')).toMatchObject({ redirectUrl: null, indexable: true });
+        expect(byPath.get('/self-refresh-now')).toMatchObject({ redirectUrl: `${origin}/self-refresh-now`, indexabilityReason: 'Redirected' });
+    });
+
+    it('reports the size of the bytes as served, not the browser\'s decoded text', async () => {
+        const latin1 = await crawl('/latin1', { renderJs: true, maxDepth: 0 });
+        expect(latin1.byPath.get('/latin1')).toMatchObject({ sizeBytes: LATIN1_BODY.length, title: 'Café' });
+        const bom = await crawl('/bom', { renderJs: true, maxDepth: 0 });
+        expect(bom.byPath.get('/bom')).toMatchObject({ sizeBytes: BOM_BODY.length, title: 'BOM' });
+    });
+
+    it('waits after load for timers and fetches, so content and links added a moment later are seen', async () => {
+        const { byPath } = await crawl('/delayed', { renderJs: true, maxDepth: 0 });
+        expect(byPath.get('/delayed')).toMatchObject({ title: 'Rendered later', internalLinks: 2, uniqueJsOutlinks: 2 });
+        const redirect = await crawl('/delayed-redirect', { renderJs: true, maxDepth: 0 });
+        expect(redirect.byPath.get('/delayed-redirect')).toMatchObject({ redirectType: 'JavaScript Redirect', redirectUrl: `${origin}/c`, indexabilityReason: 'Redirected' });
+    });
+
+    it('does not merge an iframe\'s content into the page', async () => {
+        const { byPath } = await crawl('/iframe', { renderJs: true, maxDepth: 0 });
+        expect(byPath.get('/iframe')).toMatchObject({ h1: 'Outer', h1Count: 1, internalLinks: 0, wordCount: 1 });
+    });
+
+    it('does not run a script robots.txt disallows', async () => {
+        const { byPath } = await crawl('/robots-script', { renderJs: true, maxDepth: 0 });
+        expect(byPath.get('/robots-script')).toMatchObject({ h1: 'Main', h1Count: 1 });
+        expect(requested).not.toContain('/private/add.js');
+    });
+
+    it('keeps a noindex from the served HTML that JavaScript removes, as Google does', async () => {
+        const { byPath } = await crawl('/noindex-removed', { renderJs: true, maxDepth: 0 });
+        expect(byPath.get('/noindex-removed')).toMatchObject({ metaRobots: 'noindex', indexable: false, indexabilityReason: 'noindex (meta)' });
+    });
+
+    it('reads XHTML that is not well-formed XML as HTML instead of Chromium\'s error page', async () => {
+        const { byPath } = await crawl('/xhtml-bad', { renderJs: true, maxDepth: 0 });
+        expect(byPath.get('/xhtml-bad')).toMatchObject({ status: 200, title: 'Bad XHTML', error: null });
     });
 
     it('does not report history.pushState as a redirect', async () => {

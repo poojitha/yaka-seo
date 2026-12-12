@@ -5,7 +5,7 @@ import type { Page, Request as BrowserRequest } from 'playwright';
 import type { CrawlAnalysis, CrawlOptions, PageResult, PostCrawlFields } from '@shared/types';
 import { analyseCrawl, minhashSignature, type CrawledPage } from './analysis';
 import { carbonRating, co2Milligrams } from './carbon';
-import { contentText, detectBotProtection, extractSeo, linkTargets, refreshTarget, resolveUrl } from './extract';
+import { contentText, cookieNames, detectBotProtection, documentBase, extractSeo, pageLinks, refreshRedirect, resolveUrl } from './extract';
 import { loadHtml } from './html';
 
 // Report 4xx/5xx pages as results instead of letting Crawlee treat them as failures and retry.
@@ -22,15 +22,18 @@ interface PageResponse {
     headers: Record<string, string>;
     /** As reported: '1.1', '2.0', 'h2', 'http/1.1'... */
     httpVersion: string;
+    /** The body for the hash: the bytes as received in fast mode; in JS mode, Chromium's decoded text as UTF-8. */
     body: Buffer | null;
+    /** Body bytes as received, after decompression and before any charset decoding. */
+    size: number | null;
     transferredBytes: number | null;
     totalTransferredBytes: number | null;
-    /** The requested URL's own 3xx response, if the fetch followed HTTP redirects to get here. */
+    /** Browser mode: the requested URL's own 3xx response, if the browser followed HTTP redirects to get here. */
     redirect: RedirectHop | null;
     /** Browser mode: a navigation away from the loaded page (JavaScript, meta refresh) that was blocked, or null. */
     blockedNavigation: string | null;
-    /** `<a href>` values in the HTML as served, before JavaScript ran. null in fast HTML mode, where nothing runs. */
-    rawHrefs: string[] | null;
+    /** Browser mode: the HTML as served, before JavaScript ran. null in fast HTML mode, where nothing runs. */
+    served: CheerioRoot | null;
 }
 
 /** One HTTP redirect: the status and headers of the 3xx response, and where it pointed. */
@@ -44,18 +47,22 @@ interface RedirectHop {
 
 /** What the fast HTML mode's got hooks record about a request while it's in flight. */
 interface RequestTrace {
-    /** Raw (still compressed) body bytes of the final response; null if it wasn't compressed. */
+    /** Raw (still compressed) body bytes of the response; null if it wasn't compressed. */
     bytes: number | null;
-    /** The first redirect of the request, i.e. the requested URL's own response. */
-    redirect: RedirectHop | null;
 }
 
 /**
  * Browser navigation errors for URLs that answer fine over plain HTTP: a download (PDF, unknown Content-Type), a status
  * Chromium won't display (204, 205, 304 → ERR_ABORTED; 407), a redirect loop, and a page that crashes the renderer
- * (Chromium's layout crashes on a few hundred nested <div>s). JS mode fetches these over HTTP instead.
+ * (Chromium's layout crashes on a few hundred nested <div>s). JS mode fetches these over HTTP instead, without
+ * retrying in the browser.
  */
 const HTTP_FALLBACK_ERRORS = /Download is starting|net::ERR_ABORTED|net::ERR_TOO_MANY_REDIRECTS|net::ERR_UNEXPECTED_PROXY_AUTH|Target crashed/;
+/**
+ * Other network errors the browser reports (after its retry). The URL itself may still have answered, e.g. with a
+ * redirect to a host that is unreachable, so it's fetched over HTTP too before being reported as an error.
+ */
+const NETWORK_ERROR = /net::ERR_/;
 
 /** Start of a body that browsers sniff as HTML when there's no Content-Type (WHATWG MIME sniffing, simplified). */
 const HTML_SIGNATURE = /^﻿?\s*<(!doctype html|html|head|script|iframe|h1|div|font|table|a|style|title|b|body|br|p|!--)[\s>]/i;
@@ -76,6 +83,42 @@ const isHtml = (contentType: string | undefined, body: Buffer | null = null) =>
 const statusTextFor = (status: number | null, sent: string | undefined) =>
     sent || (status !== null && !(status >= 590 && status <= 599) && STATUS_CODES[status]) || '';
 
+/**
+ * How long JS mode waits after the load event for what the page does next: timers (content shown a moment later,
+ * a delayed JavaScript redirect) and fetch/XHR requests (AJAX content and links). Google's renderer waits about as long.
+ */
+const RENDER_WAIT_MS = 5000;
+/** Window property the timer tracking below exposes: how many short timeouts are still pending. */
+const PENDING_TIMERS = '__yakaSeoPendingTimers';
+/**
+ * Runs in every page before its own scripts: counts pending setTimeout() calls that fire within the render wait,
+ * so the crawler knows when the page has nothing left to do. Timeouts of RENDER_WAIT_MS or more, and setInterval(),
+ * aren't waited for.
+ */
+const TRACK_TIMERS = `(() => {
+    const pending = new Set();
+    const set = window.setTimeout;
+    const clear = window.clearTimeout;
+    window.setTimeout = function (fn, delay, ...args) {
+        if (typeof fn !== 'function' || Number(delay) >= ${RENDER_WAIT_MS}) return set.call(this, fn, delay, ...args);
+        const id = set.call(this, function () {
+            pending.delete(id);
+            return fn.apply(this, args);
+        }, delay);
+        pending.add(id);
+        return id;
+    };
+    window.clearTimeout = function (id) {
+        pending.delete(id);
+        return clear.call(this, id);
+    };
+    Object.defineProperty(window, '${PENDING_TIMERS}', { get: () => pending.size });
+})();`;
+/** Requests the render wait waits for: what a script fetches (AJAX) or loads. */
+const AWAITED_RESOURCES = new Set(['fetch', 'xhr', 'script']);
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /** A got response, as fast HTML mode and the JS-mode HTTP fallback receive it. */
 interface GotResponseLike {
     /** The final URL, after redirects. */
@@ -86,7 +129,7 @@ interface GotResponseLike {
     httpVersion: string;
 }
 
-/** A got response as a PageResponse. `trace` is what the got hooks recorded for it. */
+/** A got response as a PageResponse. `body` is the body as received; `trace` is what the got hooks recorded for it. */
 function gotPageResponse(response: GotResponseLike, body: Buffer, trace: RequestTrace | undefined): PageResponse {
     const headers = Object.fromEntries(
         Object.entries(response.headers).map(([k, v]) => [
@@ -103,12 +146,13 @@ function gotPageResponse(response: GotResponseLike, body: Buffer, trace: Request
         headers,
         httpVersion: response.httpVersion,
         body,
+        size: body.length,
         transferredBytes: transferred,
         // Only the requested URL is fetched, none of its resources.
         totalTransferredBytes: transferred,
-        redirect: trace?.redirect ?? null,
+        redirect: null,
         blockedNavigation: null,
-        rawHrefs: null,
+        served: null,
     };
 }
 
@@ -124,27 +168,48 @@ const NOT_ANALYSED: PostCrawlFields = {
     nearDuplicates: null,
 };
 
-/** Minimal DOMParser typing for code that runs inside the page (main's tsconfig has no DOM types). */
-type BrowserGlobals = {
-    DOMParser: new () => {
-        parseFromString(html: string, type: string): { querySelectorAll(selector: string): ArrayLike<{ getAttribute(name: string): string | null }> };
-    };
-};
-
 const HTTP_VERSIONS: Record<string, string> = { 'http/1.0': '1.0', 'http/1.1': '1.1', h2: '2', '2.0': '2', h3: '3' };
 
 /**
- * CheerioCrawler that reads a response with an unknown charset (`charset=utf-6`) as UTF-8 instead of failing it.
- * Browsers ignore a charset label they don't know, so we do too.
+ * A request for `url` (absolute, without #fragment). The URL itself is the unique key: Crawlee's default key drops a
+ * trailing slash and `utm_` parameters and sorts the query, which would merge `/x/` with `/x`, or a redirect to
+ * `?utm_source=…` with its target, although they're different URLs that can answer differently.
+ */
+const toRequest = (url: string) => ({ url, uniqueKey: url });
+
+/** Fast HTML mode: each response body's chunks as received (decompressed, before charset decoding), by request. */
+const rawBodies = new WeakMap<object, Buffer[]>();
+
+/**
+ * CheerioCrawler that reads a response with an unknown charset (`charset=utf-6`) as UTF-8 instead of failing it, as
+ * browsers ignore a charset label they don't know. It also keeps the body's bytes as received: Crawlee converts other
+ * charsets to UTF-8, which changes the size and drops a byte order mark.
  */
 class LenientCheerioCrawler extends CheerioCrawler {
     protected override _encodeResponse(...[request, response, encoding]: Parameters<CheerioCrawler['_encodeResponse']>) {
+        let encoded: ReturnType<CheerioCrawler['_encodeResponse']>;
         try {
-            return super._encodeResponse(request, response, encoding);
+            encoded = super._encodeResponse(request, response, encoding);
         } catch {
             // Thrown before anything is read, only for an encoding neither Node nor iconv-lite knows. No encoding means UTF-8.
-            return super._encodeResponse(request, response, undefined as unknown as BufferEncoding);
+            encoded = super._encodeResponse(request, response, undefined as unknown as BufferEncoding);
         }
+        // Crawlee starts reading the stream in this same tick, so no chunk is missed. 'data' is also emitted for
+        // chunks it reads with read(), so this doesn't take any data from it.
+        const chunks: Buffer[] = [];
+        rawBodies.set(request, chunks);
+        response.on('data', (chunk: Buffer | string) => chunks.push(Buffer.from(chunk)));
+        // For another charset Crawlee returns a re-encoding stream that only copies the status code, headers and URL.
+        if (encoded.response !== response) Object.assign(encoded.response, { httpVersion: response.httpVersion, statusMessage: response.statusMessage });
+        return encoded;
+    }
+}
+
+/** PlaywrightCrawler that lets the page's request routing ask robots.txt (Crawlee keeps that lookup protected). */
+class RobotsAwarePlaywrightCrawler extends PlaywrightCrawler {
+    async allowedByRobots(url: string): Promise<boolean> {
+        const robots = await this.getRobotsTxtFileForUrl(url);
+        return !robots || robots.isAllowed(url, '*');
     }
 }
 
@@ -205,17 +270,30 @@ export class SiteCrawler {
          * (blocked by robots.txt): Crawlee's skip callback only says which URL it skipped.
          */
         const linkDepths = new Map<string, number>();
-        const noteLinks = (targets: string[], depth: number) => {
-            for (const t of targets) if ((linkDepths.get(t) ?? Infinity) > depth) linkDepths.set(t, depth);
-        };
 
         /** Fast HTML mode and the JS-mode HTTP fallback: per-request state filled in by got hooks. */
         const traces = new WeakMap<Request, RequestTrace>();
         /** got hooks that fill in a fresh trace for the request. */
         const traceHooks = (request: Request) => {
-            const trace: RequestTrace = { bytes: null, redirect: null };
+            const trace: RequestTrace = { bytes: null };
             traces.set(request, trace);
-            return { beforeRequest: [countRawBodyBytes(trace)], beforeRedirect: [recordFirstRedirect(trace)] };
+            return { beforeRequest: [countRawBodyBytes(trace)] };
+        };
+
+        type AddRequests = (requests: { url: string; uniqueKey: string }[]) => Promise<unknown>;
+        /**
+         * Queues same-hostname URLs found on `request`'s page. addRequests applies the depth, robots.txt and page
+         * limits. Not Crawlee's enqueueLinks: it would key the URLs its own way (see toRequest), and it drops a
+         * request whose redirect leaves the hostname before we can report that redirect.
+         */
+        const queueUrls = async (request: Request, urls: string[], addRequests: AddRequests) => {
+            const unique = [...new Set(urls)];
+            for (const url of unique) if ((linkDepths.get(url) ?? Infinity) > request.crawlDepth + 1) linkDepths.set(url, request.crawlDepth + 1);
+            if (unique.length) await addRequests(unique.map(toRequest));
+        };
+        /** Queues a redirect target, if it's on the crawl's hostname. */
+        const queueTarget = async (request: Request, target: string, addRequests: AddRequests) => {
+            if (new URL(target).hostname === new URL(request.url).hostname) await queueUrls(request, [target], addRequests);
         };
 
         const shared = {
@@ -239,36 +317,14 @@ export class SiteCrawler {
                     request.userData.startedAt = Date.now();
                 },
             ],
-            failedRequestHandler: async ({ request, addRequests }: { request: Request; addRequests: Queue['addRequests'] }, error: Error) => {
-                // A redirect loop fails after too many hops, but the URL itself still answered with a redirect, whose
-                // next hop is crawled as usual (so each URL of the loop gets its row).
-                const hop = traces.get(request)?.redirect;
-                if (!hop) return report(errorResult(request, error.message));
-                const row = redirectResult(request, hop);
-                report(row);
-                if (row.redirectUrl) await enqueueTarget(request, row.redirectUrl, { addRequests });
-            },
+            failedRequestHandler: ({ request }: { request: Request }, error: Error) => report(errorResult(request, error.message)),
         };
 
-        interface Queue {
-            enqueueLinks: (opts: { strategy: 'same-hostname' }) => Promise<unknown>;
-            addRequests: (requests: string[]) => Promise<unknown>;
-        }
-        /**
-         * Queues a redirect target, if it's on the crawl's hostname (checked here, since Crawlee compares against the
-         * loaded URL). addRequests, not enqueueLinks: the latter does nothing when the response isn't HTML (a 3xx
-         * without a Content-Type, or one leading to an image), but both apply the depth, robots.txt and page limits.
-         */
-        const enqueueTarget = async (request: Request, target: string, queue: Pick<Queue, 'addRequests'>) => {
-            if (new URL(target).hostname !== new URL(request.url).hostname) return;
-            noteLinks([target], request.crawlDepth + 1);
-            await queue.addRequests([target]);
-        };
-
-        const handlePage = async (request: Request, res: PageResponse, $: CheerioRoot, queue: Queue) => {
+        const handlePage = async (request: Request, res: PageResponse, $: CheerioRoot, addRequests: AddRequests) => {
             const { status, headers, body } = res;
             // An HTTP redirect is its own row, and only its next hop is queued: the page it leads to is reported as
-            // that hop's row. Also covers a 3xx the client didn't follow (300, 305).
+            // that hop's row. Also covers a 3xx the client didn't follow (300, 305). A 3xx with no usable Location
+            // (a 304, or an empty Location) isn't a redirect, just a status.
             const hop =
                 res.redirect ??
                 (status !== null && status >= 300 && status < 400 && headers['location']
@@ -277,7 +333,7 @@ export class SiteCrawler {
             if (hop) {
                 const row = redirectResult(request, hop, HTTP_VERSIONS[res.httpVersion.toLowerCase()] ?? res.httpVersion);
                 report(row);
-                if (row.redirectUrl) await enqueueTarget(request, row.redirectUrl, queue);
+                if (row.redirectUrl) await queueTarget(request, row.redirectUrl, addRequests);
                 return;
             }
             const co2Mg = res.totalTransferredBytes === null ? null : co2Milligrams(res.totalTransferredBytes);
@@ -287,7 +343,7 @@ export class SiteCrawler {
                 contentType: headers['content-type'] ?? null,
                 httpVersion: HTTP_VERSIONS[res.httpVersion.toLowerCase()] ?? res.httpVersion,
                 lastModified: headers['last-modified'] ?? '',
-                sizeBytes: body?.length ?? null,
+                sizeBytes: res.size,
                 transferredBytes: res.transferredBytes,
                 totalTransferredBytes: res.totalTransferredBytes,
                 co2Mg,
@@ -305,37 +361,36 @@ export class SiteCrawler {
                 });
                 return;
             }
-            // A 4xx/5xx page's links aren't followed, and its content isn't analysed (title, meta tags, word count and
-            // outlinks stay blank): the error page says nothing about the URL's real content.
-            // Only the response itself (status, headers, size) is reported.
-            const followed = status === null || status < 400;
-            if (!followed) $ = loadHtml('');
+            // Only a 2xx page's content is analysed and its links followed. A 4xx/5xx error page, or a 3xx without a
+            // Location, says nothing about the URL's real content: title, meta tags, word count and outlinks stay
+            // blank, and only the response itself (status, headers, size) is reported.
+            const analysed = status === null || (status >= 200 && status < 300);
+            if (!analysed) $ = loadHtml('');
+            const served = analysed ? res.served : null;
             const pageUrl = resolveUrl(request.loadedUrl ?? request.url, request.url) ?? request.url;
             const base = baseResult(request);
-            const seo = extractSeo($, pageUrl, status, headers, body?.toString('utf8').length);
-            // Pages that send the browser elsewhere after loading. A refresh without a URL just reloads the page.
-            const refreshHeader = refreshTarget(headers['refresh'] ?? '', pageUrl);
-            const metaRefresh = refreshTarget(seo.metaRefresh, pageUrl);
+            const seo = extractSeo($, pageUrl, status, headers, body?.toString('utf8').length, served);
+            // Pages that send the browser elsewhere after loading (see refreshRedirect() for what counts).
+            const refreshHeader = refreshRedirect(headers['refresh'] ?? '', pageUrl);
+            const metaRefresh = refreshRedirect(seo.metaRefresh, pageUrl, documentBase($, pageUrl));
+            // A blocked navigation back to the page itself is a reload (a delayed self-refresh), not a redirect.
+            const navigation = analysed && res.blockedNavigation ? resolveUrl(res.blockedNavigation, pageUrl) : null;
+            const jsRedirect = navigation !== pageUrl ? navigation : null;
             const [redirectType, redirectUrl] = refreshHeader
                 ? ['HTTP Refresh Redirect', refreshHeader]
                 : metaRefresh
                   ? ['Meta Refresh Redirect', metaRefresh]
-                  : res.blockedNavigation
-                    ? ['JavaScript Redirect', res.blockedNavigation]
+                  : jsRedirect
+                    ? ['JavaScript Redirect', jsRedirect]
                     : ['', null];
-            const redirectsAway = redirectUrl !== null && redirectUrl !== pageUrl;
-            // extractSeo() already treats a refresh elsewhere as a redirect; a JavaScript one is only known here.
-            if (redirectsAway && seo.indexable) Object.assign(seo, { indexable: false, indexabilityReason: 'Redirected' });
+            // extractSeo() already treats a refresh as a redirect; a JavaScript one is only known here.
+            if (redirectUrl !== null) Object.assign(seo, { indexable: false, indexabilityReason: 'Redirected' });
 
-            const links = linkTargets(
-                $('a[href]')
-                    .map((_, el) => $(el).attr('href')!)
-                    .get(),
-                pageUrl,
-            );
+            const links = pageLinks($, pageUrl);
             // A link in the rendered page that the served HTML doesn't have was added by JavaScript.
-            const served = res.rawHrefs && new Set(Object.values(linkTargets(res.rawHrefs, pageUrl)).flat());
-            const jsOnly = (targets: string[]) => new Set(served ? targets.filter((t) => !served.has(t)) : []);
+            const servedLinks = served && pageLinks(served, pageUrl);
+            const servedTargets = servedLinks && new Set([...servedLinks.internal, ...servedLinks.external]);
+            const jsOnly = (targets: string[]) => new Set(servedTargets ? targets.filter((t) => !servedTargets.has(t)) : []);
             const jsInternal = jsOnly(links.internal);
 
             report(
@@ -358,11 +413,8 @@ export class SiteCrawler {
                     signature: seo.indexable ? minhashSignature(contentText($)) : null,
                 },
             );
-            if (followed) {
-                noteLinks(links.internal, request.crawlDepth + 1);
-                await queue.enqueueLinks({ strategy: 'same-hostname' });
-            }
-            if (redirectsAway) await enqueueTarget(request, redirectUrl!, queue);
+            if (analysed) await queueUrls(request, links.internal, addRequests);
+            if (redirectUrl) await queueTarget(request, redirectUrl, addRequests);
         };
 
         const { userAgent } = options;
@@ -370,36 +422,22 @@ export class SiteCrawler {
         type SendRequest = (options: Record<string, unknown>) => Promise<GotResponseLike & { body: unknown }>;
         /**
          * JS mode: reports a URL the browser couldn't show as a page (see HTTP_FALLBACK_ERRORS) by fetching it over
-         * plain HTTP, the same way fast HTML mode does: its links and a redirect's target are queued.
+         * plain HTTP, the same way fast HTML mode does: its links and a redirect's target are queued. Redirects aren't
+         * followed: a redirect is reported as its own row, and its target fetched as another.
          */
-        const fetchOverHttp = async (request: Request, sendRequest: SendRequest, addRequests: Queue['addRequests']) => {
+        const fetchOverHttp = async (request: Request, sendRequest: SendRequest, addRequests: AddRequests) => {
             request.userData.startedAt = Date.now();
-            /** Same-hostname links of the fetched page; handlePage() decides whether they're followed. */
-            let links: string[] = [];
-            const queue: Queue = { enqueueLinks: async () => links.length && addRequests(links), addRequests };
-            try {
-                const response = await sendRequest({
-                    responseType: 'buffer',
-                    throwHttpErrors: false,
-                    hooks: traceHooks(request),
-                    ...(userAgent && { headers: { 'user-agent': userAgent } }),
-                });
-                const body = Buffer.isBuffer(response.body) ? response.body : Buffer.from(String(response.body ?? ''));
-                const pageResponse = gotPageResponse(response, body, traces.get(request));
-                const document = isHtml(pageResponse.headers['content-type'], body) ? loadHtml(body.toString('utf8')) : loadHtml('');
-                const hrefs = document('a[href]')
-                    .map((_, el) => document(el).attr('href')!)
-                    .get();
-                links = linkTargets(hrefs, response.url ?? request.url).internal;
-                await handlePage(request, pageResponse, document, queue);
-            } catch (error) {
-                // A redirect loop fails after too many hops, but the URL itself still answered with a redirect.
-                const hop = traces.get(request)?.redirect;
-                if (!hop) throw error;
-                const row = redirectResult(request, hop);
-                report(row);
-                if (row.redirectUrl) await enqueueTarget(request, row.redirectUrl, queue);
-            }
+            const response = await sendRequest({
+                responseType: 'buffer',
+                throwHttpErrors: false,
+                followRedirect: false,
+                hooks: traceHooks(request),
+                ...(userAgent && { headers: { 'user-agent': userAgent } }),
+            });
+            const body = Buffer.isBuffer(response.body) ? response.body : Buffer.from(String(response.body ?? ''));
+            const pageResponse = gotPageResponse(response, body, traces.get(request));
+            const document = isHtml(pageResponse.headers['content-type'], body) ? loadHtml(body.toString('utf8')) : loadHtml('');
+            await handlePage(request, pageResponse, document, addRequests);
         };
         if (options.renderJs) {
             /** Every request each page has finished loading, for Total Transferred. */
@@ -408,16 +446,42 @@ export class SiteCrawler {
             const blockedNavigations = new WeakMap<Page, string>();
             /** Resolves when a page's navigation away is blocked; see the post-navigation hook. */
             const navigationBlocked = new WeakMap<Page, Promise<void>>();
-            this.crawler = new PlaywrightCrawler(
+            /** Fetch/XHR/script requests each page has in flight, for the render wait. */
+            const pendingRequests = new WeakMap<Page, Set<BrowserRequest>>();
+            /**
+             * Each page's document request, as CDP reports it: its body bytes as received (counted after
+             * decompression), and the protocol of the first HTTP redirect it followed, if any.
+             */
+            const documents = new WeakMap<Page, { requestId: string; bytes: number; redirectProtocol: string }>();
+
+            /**
+             * After the load event, waits until the page has no short timer pending and no fetch/XHR/script in flight
+             * (checked twice, 100 ms apart, since a finished request can start another), at most RENDER_WAIT_MS, or
+             * until the page tries to navigate away.
+             */
+            const settle = async (page: Page, blocked: Promise<void>) => {
+                const deadline = Date.now() + RENDER_WAIT_MS;
+                const isBlocked = blocked.then(() => true);
+                for (let idleChecks = 0; idleChecks < 2 && Date.now() < deadline; ) {
+                    const timers = await page.evaluate((key) => (globalThis as unknown as Record<string, number>)[key] ?? 0, PENDING_TIMERS).catch(() => 0);
+                    idleChecks = timers === 0 && !pendingRequests.get(page)?.size ? idleChecks + 1 : 0;
+                    if (idleChecks === 2) break;
+                    if (await Promise.race([sleep(100).then(() => false), isBlocked])) break;
+                }
+            };
+
+            const crawler: RobotsAwarePlaywrightCrawler = new RobotsAwarePlaywrightCrawler(
                 {
                     ...shared,
                     headless: true,
+                    // An iframe's content is another document, not part of the page (Crawlee merges it in by default).
+                    ignoreIframes: true,
                     // Retrying in the browser would fail the same way; the HTTP fallback below runs instead.
                     errorHandler: ({ request }, error) => {
                         if (HTTP_FALLBACK_ERRORS.test(error.message)) request.noRetry = true;
                     },
                     failedRequestHandler: async ({ request, sendRequest, addRequests }, error) => {
-                        if (!HTTP_FALLBACK_ERRORS.test(error.message)) return report(errorResult(request, error.message));
+                        if (!HTTP_FALLBACK_ERRORS.test(error.message) && !NETWORK_ERROR.test(error.message)) return report(errorResult(request, error.message));
                         await fetchOverHttp(request, sendRequest as unknown as SendRequest, addRequests).catch((e: Error) =>
                             report(errorResult(request, e.message)),
                         );
@@ -436,7 +500,7 @@ export class SiteCrawler {
                     },
                     preNavigationHooks: [
                         ...shared.preNavigationHooks,
-                        async ({ page }, gotoOptions) => {
+                        async ({ page, request }, gotoOptions) => {
                             // goto() returns at commit; the post-navigation hook then waits for load (see there).
                             if (gotoOptions) gotoOptions.waitUntil = 'commit';
                             let onBlocked!: () => void;
@@ -444,18 +508,40 @@ export class SiteCrawler {
                             const finished: BrowserRequest[] = [];
                             page.on('requestfinished', (r) => finished.push(r));
                             finishedRequests.set(page, finished);
+                            const pending = new Set<BrowserRequest>();
+                            pendingRequests.set(page, pending);
+                            page.on('request', (r) => AWAITED_RESOURCES.has(r.resourceType()) && pending.add(r));
+                            page.on('requestfinished', (r) => pending.delete(r));
+                            page.on('requestfailed', (r) => pending.delete(r));
+                            await page.addInitScript(TRACK_TIMERS);
                             // Pages share a browser cache, so CSS/JS fetched by an earlier page would count as 0 bytes.
                             // Total Transferred should be what a first-time visitor downloads.
                             // Chromium only applies setCacheDisabled while the session has the Network domain enabled.
                             const cdp = await page.context().newCDPSession(page);
                             await cdp.send('Network.enable').catch(() => {});
                             await cdp.send('Network.setCacheDisabled', { cacheDisabled: true }).catch(() => {});
+                            // Playwright's response body is Chromium's decoded text re-encoded as UTF-8, so its length
+                            // isn't the size served (Latin-1 grows, a byte order mark is dropped). CDP reports the bytes
+                            // received; the first document request is the navigation (redirects keep its id).
+                            const document = { requestId: '', bytes: 0, redirectProtocol: '' };
+                            documents.set(page, document);
+                            cdp.on('Network.requestWillBeSent', (e) => {
+                                if (!document.requestId && e.type === 'Document') document.requestId = e.requestId;
+                                // Each redirect hop is announced with the 3xx response it came from.
+                                if (e.requestId === document.requestId && e.redirectResponse && !document.redirectProtocol) {
+                                    document.redirectProtocol = e.redirectResponse.protocol ?? '';
+                                }
+                            });
+                            cdp.on('Network.dataReceived', (e) => {
+                                if (e.requestId === document.requestId) document.bytes += e.dataLength;
+                            });
                             // Keep the page on the URL being crawled. A meta refresh or JavaScript redirect would
                             // otherwise replace it mid-extraction ("Execution context was destroyed"). The attempt is
                             // recorded as the page's redirect instead, and its target crawled separately.
                             // HTTP redirect hops (redirectedFrom set) are part of the first navigation and pass.
                             let navigated = false;
-                            await page.route('**/*', (route) => {
+                            const origin = new URL(request.url).origin;
+                            await page.route('**/*', async (route) => {
                                 const req = route.request();
                                 if (req.isNavigationRequest() && req.frame() === page.mainFrame() && !req.redirectedFrom()) {
                                     if (navigated) {
@@ -466,6 +552,10 @@ export class SiteCrawler {
                                         return route.abort('aborted');
                                     }
                                     navigated = true;
+                                } else if (!req.isNavigationRequest() && new URL(req.url()).origin === origin && !(await crawler.allowedByRobots(req.url()))) {
+                                    // Search engines don't fetch a script, stylesheet or image robots.txt disallows, so
+                                    // whatever it would add to the page isn't seen. (Other hosts' robots.txt isn't checked.)
+                                    return route.abort('blockedbyclient');
                                 }
                                 return route.continue();
                             });
@@ -476,10 +566,12 @@ export class SiteCrawler {
                             // Normally this is the load event, as goto() would wait for. But a script that
                             // navigates while the page is still loading (inline location.replace()) stops the
                             // parser: once that navigation is blocked, load never fires, so stop waiting then.
-                            await Promise.race([page.waitForLoadState('load'), navigationBlocked.get(page)]);
+                            const blocked = navigationBlocked.get(page)!;
+                            const loaded = await Promise.race([page.waitForLoadState('load').then(() => true), blocked.then(() => false)]);
+                            if (loaded) await settle(page, blocked);
                         },
                     ],
-                    async requestHandler({ request, response, page, parseWithCheerio, enqueueLinks, addRequests, sendRequest }) {
+                    async requestHandler({ request, response, page, parseWithCheerio, addRequests, sendRequest }) {
                         const redirect = response ? await firstRedirect(response.request()) : null;
                         // Chromium upgrades http:// to https:// by itself for a host that sent HSTS earlier in the
                         // crawl: a "307 Internal Redirect" the server never sent. What the server really answers for
@@ -497,7 +589,11 @@ export class SiteCrawler {
                         // "name.png (120×38)"), which isn't the site's content: like fast mode, it gets an empty document.
                         // Without a Content-Type, Chromium sniffs the body and renders HTML as a page.
                         const html = !response || !contentType || isHtml(contentType);
-                        const $ = html ? await parseWithCheerio() : loadHtml('');
+                        const body = (await response?.body().catch(() => null)) ?? null;
+                        let $ = html ? await parseWithCheerio() : loadHtml('');
+                        // XHTML that isn't well-formed XML gets Chromium's parse error page instead of a DOM; read it
+                        // as HTML, as fast mode and search engines do.
+                        if (body && $('parsererror').length && /xml/i.test(contentType ?? '')) $ = loadHtml(body.toString('utf8'));
                         // Playwright's Response doesn't expose the protocol; Navigation Timing does ('h2', 'http/1.1').
                         const httpVersion = await page
                             .evaluate(() => (performance.getEntriesByType('navigation')[0] as { nextHopProtocol?: string } | undefined)?.nextHopProtocol ?? '')
@@ -508,36 +604,30 @@ export class SiteCrawler {
                                 // Negative for a cached response (Playwright subtracts header size from 0 bytes on the wire).
                                 .then((s) => Math.max(0, s.responseBodySize))
                                 .catch(() => 0);
-                        // Resources still loading when the handler runs (after the load event) aren't counted.
+                        // Resources still loading when the handler runs (after the render wait) aren't counted.
                         const resourceSizes = await Promise.all((finishedRequests.get(page) ?? []).map(bodySize));
-                        const body = (await response?.body().catch(() => null)) ?? null;
-                        // Parse the served HTML with the browser's own parser, so no HTML library is needed in main.
-                        const rawHrefs = body && html
-                            ? await page
-                                  .evaluate((html) => {
-                                      const doc = new (globalThis as unknown as BrowserGlobals).DOMParser().parseFromString(html, 'text/html');
-                                      return Array.from(doc.querySelectorAll('a[href]'), (a) => a.getAttribute('href') ?? '');
-                                  }, body.toString('utf8'))
-                                  .catch(() => null)
-                            : null;
                         const pageResponse: PageResponse = {
                             status: response?.status() ?? null,
                             statusText: response?.statusText() ?? '',
                             // allHeaders(), not headers(): the latter omits Set-Cookie.
                             headers: (await response?.allHeaders().catch(() => null)) ?? response?.headers() ?? {},
-                            httpVersion,
+                            // A redirect row reports its own response's protocol, not that of the page it led to
+                            // (often on another host).
+                            httpVersion: (redirect && documents.get(page)?.redirectProtocol) || httpVersion,
                             body,
+                            size: documents.get(page)?.bytes || (body?.length ?? null),
                             transferredBytes: response ? await bodySize(response.request()) : null,
                             totalTransferredBytes: resourceSizes.reduce((a, b) => a + b, 0),
                             redirect,
                             blockedNavigation: blockedNavigations.get(page) ?? null,
-                            rawHrefs,
+                            served: body && html ? loadHtml(body.toString('utf8')) : null,
                         };
-                        await handlePage(request, pageResponse, $, { enqueueLinks, addRequests });
+                        await handlePage(request, pageResponse, $, addRequests);
                     },
                 },
                 config,
             );
+            this.crawler = crawler;
         } else {
             this.crawler = new LenientCheerioCrawler(
                 {
@@ -550,27 +640,32 @@ export class SiteCrawler {
                         ...shared.preNavigationHooks,
                         ({ request }, gotOptions) => {
                             if (userAgent) gotOptions.headers = { ...gotOptions.headers, 'user-agent': userAgent };
+                            // Each redirect is reported as its own row and its target queued as another request, so
+                            // the 3xx itself is the response (a redirect loop or one to another host then just works).
+                            gotOptions.followRedirect = false;
                             const hooks = traceHooks(request);
                             gotOptions.hooks = {
                                 ...gotOptions.hooks,
                                 beforeRequest: [...(gotOptions.hooks?.beforeRequest ?? []), ...(hooks.beforeRequest as never[])],
-                                beforeRedirect: [...(gotOptions.hooks?.beforeRedirect ?? []), ...(hooks.beforeRedirect as never[])],
                             };
                         },
                     ],
-                    async requestHandler({ request, response, body, contentType, $, enqueueLinks, addRequests }) {
-                        const buffer = Buffer.isBuffer(body) ? body : Buffer.from(body);
-                        const pageResponse = gotPageResponse(response, buffer, traces.get(request));
+                    async requestHandler({ request, response, body, contentType, $, addRequests }) {
+                        // Crawlee has decoded the body (other charsets to UTF-8); size and hash use the bytes as received.
+                        const text = typeof body === 'string' ? body : body.toString('utf8');
+                        const received = rawBodies.get(request);
+                        const bytes = received ? Buffer.concat(received) : Buffer.from(body);
+                        const pageResponse = gotPageResponse(response, bytes, traces.get(request));
                         // Crawlee parses HTML with htmlparser2, which doesn't build the tree a browser does: no implied
                         // <body> around bare text, and a body-only element (<div>, <p>…) inside <head> doesn't end the head. Pages
                         // are re-parsed with Cheerio's HTML5 parser so fields match what search engines see.
                         // Crawlee only parses HTML and XML; anything else gets an empty document, so its row still
                         // carries the header-based fields (X-Robots-Tag, Link canonical). ($ is typed as always set, but isn't.)
                         // Without a Content-Type, the body is sniffed as a browser would.
-                        const parsed = !$ ? null : contentType.type.includes('xml') ? $ : loadHtml(buffer.toString('utf8'));
-                        const sniffed = !response.headers['content-type'] && isHtml(undefined, buffer);
-                        const document = parsed ?? loadHtml(sniffed ? buffer.toString('utf8') : '');
-                        await handlePage(request, pageResponse, document, { enqueueLinks, addRequests });
+                        const parsed = !$ ? null : contentType.type.includes('xml') ? $ : loadHtml(text);
+                        const sniffed = !response.headers['content-type'] && isHtml(undefined, bytes);
+                        const document = parsed ?? loadHtml(sniffed ? text : '');
+                        await handlePage(request, pageResponse, document, addRequests);
                     },
                 },
                 config,
@@ -578,7 +673,8 @@ export class SiteCrawler {
         }
 
         try {
-            await this.crawler.run([{ url: options.startUrl }]);
+            const start = resolveUrl(options.startUrl, options.startUrl) ?? options.startUrl;
+            await this.crawler.run([toRequest(start)]);
         } finally {
             this.crawler = null;
             await requestQueue.drop().catch(() => {});
@@ -633,6 +729,8 @@ function redirectResult(request: Request, hop: RedirectHop, httpVersion = ''): P
         contentType: hop.headers['content-type'] ?? null,
         httpVersion,
         lastModified: hop.headers['last-modified'] ?? '',
+        // A redirect often sets a session or tracking cookie before sending the visitor on.
+        cookies: cookieNames(hop.headers['set-cookie'] ?? ''),
         indexabilityReason: 'Redirected',
         error: null,
     };
@@ -653,23 +751,6 @@ async function firstRedirect(final: BrowserRequest): Promise<RedirectHop | null>
     };
 }
 
-/** got `beforeRedirect` hook (fast HTML mode) that records the first redirect: the requested URL's own response. */
-function recordFirstRedirect(trace: RequestTrace) {
-    return (
-        options: { url?: URL | string },
-        response: { statusCode: number; statusMessage?: string; headers: Record<string, string | string[] | undefined> },
-    ) => {
-        if (trace.redirect) return;
-        const headers = Object.fromEntries(Object.entries(response.headers).map(([k, v]) => [k.toLowerCase(), Array.isArray(v) ? v.join(',') : (v ?? '')]));
-        trace.redirect = {
-            status: response.statusCode,
-            statusText: response.statusMessage ?? '',
-            headers,
-            location: String(options.url ?? headers['location'] ?? ''),
-        };
-    };
-}
-
 type RequestFunction = (...args: unknown[]) => unknown;
 type ClientRequestLike = NodeJS.EventEmitter & { res?: NodeJS.EventEmitter | null };
 
@@ -686,7 +767,6 @@ function countRawBodyBytes(counter: RequestTrace) {
         const original = options.getRequestFunction();
         if (!original) return;
         const watch = (req: ClientRequestLike) => {
-            // Once per response, so after a redirect only the final response counts.
             req.on('response', (response: unknown) => {
                 const raw = req.res;
                 counter.bytes = null;

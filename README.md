@@ -234,13 +234,16 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 2. **Dispatch (main):** `index.ts` checks that the call came from the app window and validates the options with `parseCrawlOptions()`. Invalid options reject the call, and the UI shows the message as a failed crawl. It then calls `SiteCrawler.run()` **without awaiting it**, so the IPC call returns immediately. Results arrive through a callback and are **buffered**. Every 250 ms the buffer is flushed to the renderer as a `crawl:results` event, along with a `crawl:progress` update. This stops fast crawls from flooding the UI with one message per page.
 3. **Crawl setup (`crawler.ts`):**
    - A new `Configuration({ persistStorage: false })` and a uniquely named `RequestQueue` are created for **each** crawl.
-   - The crawler is chosen from `renderJs`: `LenientCheerioCrawler` (a `CheerioCrawler` subclass that reads an unknown charset as UTF-8, as browsers do, instead of failing the request) or `PlaywrightCrawler`.
+   - The crawler is chosen from `renderJs`: `LenientCheerioCrawler` (a `CheerioCrawler` subclass that reads an unknown charset as UTF-8, as browsers do, instead of failing the request, and keeps the body's bytes as received for size and hash) or `RobotsAwarePlaywrightCrawler` (a `PlaywrightCrawler` subclass whose page routing can ask robots.txt).
+   - Fast mode doesn't follow redirects (`followRedirect: false`): each 3xx is its own response and row, and its target is queued as another request.
    - Shared options: `maxRequestsPerCrawl`, `maxCrawlDepth`, `maxConcurrency`, `respectRobotsTxtFile`, `useSessionPool: false`, one retry.
 4. **Per page:**
    - A `preNavigationHooks` hook records the start time, which is used for response time.
    - The mode-specific `requestHandler` gets the status and headers from its own response type. For example, Cheerio has `response.statusCode` and Playwright has `response.status()`.
-   - It then calls the shared `handlePage()`. A 3xx is reported first as a redirect row with no content, its next hop is queued, and nothing else runs. Otherwise, if `detectBotProtection()` recognizes a CDN block or challenge page, the row is reported as blocked and its links are ignored. Otherwise it runs `extractSeo()`, reports the row, and adds same-hostname `<a href>` links to the queue (only if the status is below 400). The target of a `Refresh` header or a blocked JavaScript navigation is queued whatever the status, so a 4xx/5xx page that redirects this way still leads to its target. A 4xx/5xx page's content isn't analysed at all (title, meta tags, word count and outlinks stay blank): the error page says nothing about the URL's real content.
-5. **Failures:** timeouts, DNS errors and similar go to `failedRequestHandler` and appear as rows with `error` set. In fast mode, a failure after a redirect (a redirect loop gives up after too many hops) is reported as that redirect instead, and its next hop is queued. A linked file that isn't HTML (an image, a PDF, a 204 with no body) is not a failure: it's reported like a page with an empty document, so it gets its status, headers, size and any header directives (X-Robots-Tag, `Link` canonical). Fast mode is the exception for XML: a `Content-Type` containing `xml` (including XHTML) keeps Crawlee's parsed document, while JS mode gives XML an empty document and treats XHTML as HTML. A typical sitemap or feed has no HTML-named elements, so its fields are blank either way. In JS mode, anything the browser can't show as a page (a download, a 204/205/304/407, a redirect loop, a page that crashes the renderer) fails navigation; those URLs are fetched once over plain HTTP instead, with no retry in the browser. Audio and video responses are fetched the same way, since Chromium's media player never finishes loading them. So are `http://` URLs of a host that sent HSTS earlier in the crawl: Chromium would otherwise upgrade them to https itself and report a 307 the server never sent.
+   - In JS mode, after the `load` event the page gets up to 5 s more to finish what it started: the crawler waits until no `setTimeout` shorter than 5 s is pending and no fetch, XHR or script request is in flight (an init script counts the timers). Content and links added a moment after load, AJAX content and delayed JavaScript redirects are seen; a page with nothing pending costs about 100 ms. While the page loads, scripts, stylesheets and images on its own origin that robots.txt disallows are blocked, as search engines don't fetch them. An iframe's content stays out of the page (`ignoreIframes`).
+   - It then calls the shared `handlePage()`. A 3xx with a `Location` is reported first as a redirect row with no content (with any cookies it sets), its next hop is queued, and nothing else runs. Otherwise, if `detectBotProtection()` recognizes a CDN block or challenge page, the row is reported as blocked and its links are ignored. Otherwise it runs `extractSeo()`, reports the row, and queues the same-hostname `<a href>` links (only for a 2xx page) with `addRequests`. The target of a `Refresh` header or a blocked JavaScript navigation is queued whatever the status. Only a 2xx page's content is analysed: a 4xx/5xx error page, or a 3xx without a `Location` (a 304, a broken redirect), says nothing about the URL's real content, so its title, meta tags, word count and outlinks stay blank.
+   - Every request is queued with the URL itself (without `#fragment`) as its `uniqueKey`. Crawlee's default key drops a trailing slash and `utm_` parameters and sorts the query, which would merge `/x/` with `/x` although they're different URLs. Crawlee's `enqueueLinks()` isn't used: besides its keys, it drops a request whose redirect leaves the hostname, losing that redirect's row.
+5. **Failures:** timeouts, DNS errors and similar go to `failedRequestHandler` and appear as rows with `error` set. A linked file that isn't HTML (an image, a PDF, a 204 with no body) is not a failure: it's reported like a page with an empty document, so it gets its status, headers, size and any header directives (X-Robots-Tag, `Link` canonical). Fast mode is the exception for XML: a `Content-Type` containing `xml` (including XHTML) keeps Crawlee's parsed document, while JS mode gives XML an empty document and treats XHTML as HTML. A typical sitemap or feed has no HTML-named elements, so its fields are blank either way. In JS mode, anything the browser can't show as a page (a download, a 204/205/304/407, a redirect loop, a page that crashes the renderer) fails navigation; those URLs are fetched once over plain HTTP instead (without following redirects), with no retry in the browser. Other `net::ERR_*` navigation failures are tried over HTTP too before becoming error rows: the URL may itself answer fine, for example with a redirect to a host that can't be reached. XHTML that isn't well-formed XML gets Chromium's parse-error page, so it's read from the served HTML instead. Audio and video responses are fetched the same way, since Chromium's media player never finishes loading them. So are `http://` URLs of a host that sent HSTS earlier in the crawl: Chromium would otherwise upgrade them to https itself and report a 307 the server never sent.
 6. **UI update (renderer):** each batch is appended to the React state. The filter counts, filtered view and search are recalculated with `useMemo`.
 7. **Post-crawl analysis:** while crawling, `crawler.ts` keeps each page's internal link targets, its JS-only links and a MinHash fingerprint of its text in main (they're never sent to the UI). When the crawl ends, finished or stopped, `analyseCrawl()` in `analysis.ts` works out inlinks, % of Total, link score (PageRank) and near duplicates for every page. `SiteCrawler.run()` resolves with the result, and main sends it as one `crawl:analysis` event after the last results and before the final status. The renderer merges it into the rows; until then those columns are empty.
 8. **Stop and quit:**
@@ -263,15 +266,15 @@ StartScreen.submit()                                  renderer/src/StartScreen.t
                  ├─ preNavigationHooks                main/crawler.ts                record startedAt; set User-Agent (Cheerio)
                  ├─ requestHandler                    main/crawler.ts                collect status, headers, body → PageResponse
                  │   └─ handlePage()                  main/crawler.ts
-                 │       ├─ redirectResult()          main/crawler.ts                3xx → redirect row, enqueueTarget(next hop), stop here
+                 │       ├─ redirectResult()          main/crawler.ts                3xx → redirect row, queueTarget(next hop), stop here
                  │       ├─ detectBotProtection()     main/extract.ts                block/challenge page → errorResult() row, stop here
                  │       ├─ baseResult()              main/crawler.ts                url, depth, timing, timestamp
                  │       ├─ extractSeo()              main/extract.ts                on-page SEO fields + indexability
                  │       ├─ onPage(row)               main/index.ts                  push row into buffer
-                 │       ├─ enqueueLinks()            (Crawlee)                      same-hostname links back into the queue (status < 400)
-                 │       └─ enqueueTarget()           main/crawler.ts                Refresh / JS redirect target (any status)
+                 │       ├─ queueUrls()               main/crawler.ts                same-hostname links → addRequests() (2xx only)
+                 │       └─ queueTarget()             main/crawler.ts                Refresh / JS redirect target (any status)
                  └─ failedRequestHandler              main/crawler.ts                network failure → errorResult() row
-                                                                                     (fast mode, after a redirect: redirectResult() + next hop)
+                                                                                     (JS mode: fetchOverHttp() first for net::ERR_* failures)
 
 flush() every 250 ms                                  main/index.ts                  webContents.send('crawl:results' / 'crawl:progress')
  └─ subscribe() listeners                             preload/index.ts               call the onResults / onProgress callbacks
@@ -389,7 +392,7 @@ ScreamingAI/
 | Field | Description |
 |---|---|
 | `url`, `urlEncoded` | Requested URL, normalised and percent-encoded, without any `#fragment`. The two are always identical. |
-| `redirectUrl`, `redirectType` | Where the URL redirects to, and how: `HTTP Redirect` (a 3xx, reported as its own row with no page content), `HTTP Refresh Redirect` (`Refresh` header), `Meta Refresh Redirect` or `JavaScript Redirect` (JS mode). This is the next hop: each hop of a chain, and the final page, are crawled as their own rows. In a redirect loop each URL gets a redirect row pointing at its next hop (a URL that redirects to itself points at itself), in both modes. |
+| `redirectUrl`, `redirectType` | Where the URL redirects to, and how: `HTTP Redirect` (a 3xx, reported as its own row with no page content), `HTTP Refresh Redirect` (`Refresh` header), `Meta Refresh Redirect` or `JavaScript Redirect` (JS mode). This is the next hop: each hop of a chain, and the final page, are crawled as their own rows. In a redirect loop each URL gets a redirect row pointing at its next hop (a URL that redirects to itself points at itself), in both modes. A redirect to another host is reported too; its target isn't crawled. A 3xx without a `Location` (a 304, a broken redirect) isn't a redirect. A refresh needs a URL to be a redirect: a plain reload (`5`) isn't one, and neither is a delayed refresh to the page itself, while an immediate refresh to itself is (it loops). A JavaScript navigation back to the page itself (a reload) isn't one either. |
 | `status`, `statusText` | HTTP status code (`null` if the request failed) and the reason phrase the server sent, custom ones included, or the standard one if it sent none (`Not Found`) |
 | `contentType` | `Content-Type` response header |
 | `httpVersion` | Protocol version: `1.1`, `2` or `3` |
@@ -397,36 +400,36 @@ ScreamingAI/
 | `cookies` | Names of cookies set by `Set-Cookie` headers |
 | `depth` | Clicks from the start URL |
 | `folderDepth` | Directories in the path: `/` and `/page` are 0, `/blog/post` is 1, `/blog/post/` is 2 |
-| `responseTimeMs` | Time from navigation start to handler (includes rendering in JS mode) |
+| `responseTimeMs` | Time from navigation start to handler (includes rendering and the render wait in JS mode) |
 | `crawlTimestamp` | When the page was processed (ISO 8601) |
-| `sizeBytes`, `hash` | Uncompressed size and MD5 of the response body. Equal hashes mean exact duplicates. In JS mode these are for the raw HTML, not the rendered DOM. |
+| `sizeBytes`, `hash` | Uncompressed size and MD5 of the response body. Equal hashes mean exact duplicates. Both are for the HTML as served, not the rendered DOM. The size is of the bytes as received, before charset decoding (a Latin-1 page or a byte order mark counts as sent); in JS mode, where Chromium only hands over its decoded text, it's taken from the browser's network events, and the hash is of that text as UTF-8. |
 | `transferredBytes` | Response body bytes as received, before decompression (headers excluded). In JS mode this is what Chromium reports, which also counts chunked-encoding framing. |
-| `totalTransferredBytes` | JS mode: `transferredBytes` of the page plus every resource it loaded by the `load` event (CSS, JS, images, fonts…), with the browser cache off so each page counts what a first-time visitor downloads. Fast HTML mode fetches only the HTML, so this equals `transferredBytes`. |
+| `totalTransferredBytes` | JS mode: `transferredBytes` of the page plus every resource it loaded by the end of the render wait (CSS, JS, images, fonts…), with the browser cache off so each page counts what a first-time visitor downloads. Fast HTML mode fetches only the HTML, so this equals `transferredBytes`. |
 | `co2Mg` | Estimated CO2e per page view from `totalTransferredBytes`, using the Sustainable Web Design Model v4 for a first-time visitor on the global average grid: 0.3 kWh/GB × 494 g/kWh = 148.2 g per GB. |
 | `carbonRating` | A+ to F from `co2Mg` (A+ ≤ 40 mg, A ≤ 79, B ≤ 145, C ≤ 209, D ≤ 278, E ≤ 359, else F). JS mode only; empty in fast HTML mode, where the total covers just the HTML. |
-| `title`, `titleLength` | `<title>` text and length |
+| `title`, `titleLength` | The title as browsers read it (`document.title`): the first `<title>`, even one in `<body>`, but never an inline SVG's. Only ordinary whitespace is collapsed, so non-breaking spaces are kept. |
 | `titlePixelWidth` | Title width in Google's desktop results (Arial 20 px). Over about 561 px gets cut off. |
-| `metaDescription`, `metaDescriptionLength` | Meta description and length |
+| `metaDescription`, `metaDescriptionLength` | Meta description and length. Like the robots and keywords tags, it only counts in `<head>`: one in `<body>`, or after an element that ends the head (a `<div>`, text), is ignored. |
 | `metaDescriptionPixelWidth` | Description width in Google's desktop results (Arial 14 px). Over about 985 px gets cut off. |
 | `metaKeywords`, `metaKeywordsLength` | Meta keywords and length (ignored by Google) |
 | `h1`, `h1Length`, `h1Second`, `h1SecondLength`, `h1Count` | First and second H1 text and lengths, H1 count |
 | `h2`, `h2Length`, `h2Count` | First H2 text and length, H2 count |
 | `canonical` | Absolute canonical URL from `<link rel="canonical">` in `<head>` (one in `<body>` is ignored), or else from an HTTP `Link: <url>; rel="canonical"` header. Compared exactly: `/page` and `/page/` are different URLs. |
-| `metaRobots`, `metaRobots2` | First and second `<meta name="robots">` or `<meta name="googlebot">` tags (lower-cased) |
-| `xRobotsTag` | `X-Robots-Tag` response header |
+| `metaRobots`, `metaRobots2` | First and second `<meta name="robots">` or `<meta name="googlebot">` tags in `<head>` (lower-cased). In JS mode the served HTML's tags come first, then any JavaScript added, so a noindex that JavaScript removes still counts, as it does for Google. |
+| `xRobotsTag` | `X-Robots-Tag` response header, as sent. For indexability only the directives for Google count: those without a user-agent prefix and after `googlebot:`, not `otherbot: noindex`. |
 | `metaRefresh` | `content` of `<meta http-equiv="refresh">` |
 | `relNext`, `relPrev` | Pagination links from `<link rel="next/prev">` in `<head>` (as are `amphtml` and `mobileAlternate`) |
 | `httpRelNext`, `httpRelPrev` | Pagination links from the HTTP `Link` header |
-| `amphtml`, `mobileAlternate` | `<link rel="amphtml">` and `<link rel="alternate" media="...">` URLs |
+| `amphtml`, `mobileAlternate` | `<link rel="amphtml">` and `<link rel="alternate" media="...">` URLs; a mobile alternate can also come from the HTTP `Link` header. Relative URLs here and in links resolve against `<base href>` when the page has one. |
 | `language` | `<html lang>` |
-| `indexable`, `indexabilityReason` | `false` with a reason: `Redirected` (3xx, or a refresh or JavaScript redirect to another URL), `Status 404` and other non-2xx statuses, `noindex (meta)` (robots or googlebot tag), `noindex (X-Robots-Tag)`, `Canonicalised`, `Blocked by robots.txt` (never requested: no status, and `statusText` says the same), `Blocked` (a bot-protection block or challenge page) or `Error` (the request failed) |
-| `wordCount` | Words in body text (scripts and styles excluded) |
+| `indexable`, `indexabilityReason` | `false` with the first reason that applies, in this order: `Redirected` (3xx, or a refresh or JavaScript redirect), `Status 404` and other non-2xx statuses (a 3xx without a `Location` is `Status 301`, `Status 304`…), `noindex (meta)` (robots or googlebot tag), `noindex (X-Robots-Tag)`, `Canonicalised`, `Blocked by robots.txt` (never requested: no status, and `statusText` says the same), `Blocked` (a bot-protection block or challenge page) or `Error` (the request failed) |
+| `wordCount` | Words in visible body text: scripts, styles, a `<title>` in the body, and elements hidden with the `hidden` attribute or an inline `display: none` are left out (stylesheets aren't evaluated). A token without a letter or digit (`&`, `-`) isn't a word. |
 | `sentenceCount`, `avgWordsPerSentence` | Sentences end at `.`, `!`, `?` and at block elements such as headings, list items and cells |
 | `fleschReadingEase`, `readability` | Flesch reading ease (English formula, higher is easier) capped to 0-100, and its band: Very Easy, Easy, Fairly Easy, Normal, Fairly Hard, Hard, Very Hard |
 | `textRatio` | Visible text characters as a percentage of the HTML as served (not the rendered page, which JavaScript can grow). |
 | `internalLinks`, `uniqueInternalLinks` | Links to the same hostname: all, and distinct URLs |
 | `externalLinks`, `uniqueExternalLinks` | Links to other hostnames: all, and distinct URLs |
-| `uniqueJsOutlinks`, `uniqueExternalJsOutlinks` | Distinct internal/external link targets in the rendered page that aren't in the HTML as served (JS mode; the served HTML is parsed with the browser's `DOMParser`). Always 0 in fast HTML mode. |
+| `uniqueJsOutlinks`, `uniqueExternalJsOutlinks` | Distinct internal/external link targets in the rendered page that aren't in the HTML as served (JS mode). Always 0 in fast HTML mode. |
 | `imagesMissingAlt` | `<img>` elements with no or empty `alt` |
 | `error` | First line of the error message for failed requests |
 
@@ -434,11 +437,11 @@ ScreamingAI/
 
 | Field | Description |
 |---|---|
-| `inlinks`, `uniqueInlinks` | Internal links to the page from other crawled pages: every link, and distinct linking pages. Self-links, and links from 4xx/5xx pages (which aren't followed), don't count. |
+| `inlinks`, `uniqueInlinks` | Internal links to the page from other crawled pages: every link, and distinct linking pages. Self-links, and links from non-2xx pages (which aren't followed), don't count. |
 | `uniqueJsInlinks` | Distinct pages whose link to this page only exists after JavaScript runs |
 | `percentOfTotal` | `uniqueInlinks` as a percentage of the crawl's 200 HTML pages |
 | `linkScore` | 0–100. PageRank (damping 0.85) over the internal link graph of crawled pages, scaled `100 × log10(1 + 9 × rank / best rank)`, so the best-linked page is 100. Comparable with the link scores of other SEO crawlers, but not identical, since their scaling isn't public. |
-| `nearDuplicates`, `closestNearDuplicate`, `closestNearDuplicateSimilarity` | Pages whose body text is at least 90% similar (MinHash over 5-word shingles, 128 hashes, LSH so pages aren't all compared pairwise), the most similar one, and its similarity in percent. Only indexable pages with at least 5 words are checked; others have `nearDuplicates` null. |
+| `nearDuplicates`, `closestNearDuplicate`, `closestNearDuplicateSimilarity` | Pages whose body text is at least 90% similar (Jaccard similarity of 3-word shingles; MinHash with 128 hashes and LSH finds candidate pairs, so pages aren't all compared pairwise, and each candidate is measured from a 256-hash bottom-k sample, exact for short pages), the most similar one, and its similarity in percent. Only indexable pages with at least 3 words are checked; others have `nearDuplicates` null. |
 
 ---
 

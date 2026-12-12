@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectBotProtection, extractSeo, refreshTarget } from '../../src/main/extract';
+import { detectBotProtection, extractSeo, googleXRobotsTag, pageLinks, refreshRedirect } from '../../src/main/extract';
 import { loadHtml } from './test-utils';
 
 const PAGE = 'https://example.com/blog/post';
@@ -37,9 +37,29 @@ describe('extractSeo: on-page fields', () => {
         expect(r.metaDescriptionLength).toBe(0);
     });
 
-    it('ignores <title> elements outside <head> (e.g. inline SVG titles)', () => {
-        const r = extract('<html><head><title>Real</title></head><body><svg><title>Icon</title></svg></body></html>');
-        expect(r.title).toBe('Real');
+    it('reads the title as document.title does: the first <title>, even in <body>, but never an SVG title', () => {
+        expect(extract('<html><head><title>Real</title></head><body><svg><title>Icon</title></svg></body></html>').title).toBe('Real');
+        expect(extract('<html><head></head><body><svg><title>Icon</title></svg></body></html>').title).toBe('');
+        expect(extract('<html><head></head><body><h1>x</h1><title>In  the body</title></body></html>').title).toBe('In the body');
+        // An unknown element ends <head>, so this title is parsed into <body>; browsers still use it.
+        expect(extract('<html><head><heda></heda><title>After a typo</title></head><body></body></html>').title).toBe('After a typo');
+    });
+
+    it('keeps non-breaking spaces in the title, collapsing only ordinary whitespace', () => {
+        const r = extract('<head><title> Double&nbsp; spaces\n here </title></head>');
+        expect(r.title).toBe('Double\u00a0 spaces here');
+        expect(r.titleLength).toBe(19);
+    });
+
+    it('only reads meta description, keywords and robots in <head>, where the parser puts them', () => {
+        const inBody = extract('<html><head><title>T</title></head><body><meta name="description" content="Body desc"><meta name="robots" content="noindex"></body></html>');
+        expect(inBody).toMatchObject({ metaDescription: '', metaRobots: '', indexable: true });
+        // A <div> in <head> ends it: what follows is in <body>.
+        const afterDiv = extract('<html><head><title>T</title><div>x</div><meta name="description" content="Late"><meta name="keywords" content="k"></head><body></body></html>');
+        expect(afterDiv).toMatchObject({ metaDescription: '', metaKeywords: '' });
+        // A second <head> inside <body> is ignored by the parser, and so is its noindex.
+        const second = extract('<html><head><title>T</title></head><body><p>x</p><head><meta name="robots" content="noindex"></head></body></html>');
+        expect(second).toMatchObject({ metaRobots: '', indexable: true });
     });
 
     it('counts headings and takes the first H1 text', () => {
@@ -61,6 +81,18 @@ describe('extractSeo: on-page fields', () => {
         expect(r.wordCount).toBe(5);
     });
 
+    it('leaves out hidden text, a <title> in the body, and tokens that are only symbols', () => {
+        const r = extract(`<body>
+            <p>one two three</p>
+            <div style="color: red; DISPLAY : none">hidden by style</div>
+            <div hidden><p>hidden by attribute</p></div>
+            <title>Not shown</title>
+            <p>four &amp; five - | 6</p>
+        </body>`);
+        expect(r.wordCount).toBe(6);
+        expect(extract('<body><p>& * # @ ! % ^ ( ) - + = | ~</p></body>').wordCount).toBe(0);
+    });
+
     it('reports zero words for an empty body', () => {
         expect(extract('<body>   </body>').wordCount).toBe(0);
     });
@@ -80,6 +112,12 @@ describe('extractSeo: on-page fields', () => {
         </body>`);
         expect(r.internalLinks).toBe(4);
         expect(r.externalLinks).toBe(2);
+    });
+
+    it('resolves links and head URLs against <base href>', () => {
+        const html = '<head><base href="/blog/folder/"><link rel="canonical" href="page"></head><body><a href="x">x</a><a href="/y">y</a></body>';
+        expect(extract(html).canonical).toBe('https://example.com/blog/folder/page');
+        expect(pageLinks(loadHtml(html), PAGE).internal).toEqual(['https://example.com/blog/folder/x', 'https://example.com/y']);
     });
 
     it('counts images with a missing or blank alt', () => {
@@ -105,6 +143,14 @@ describe('extractSeo: on-page fields', () => {
         expect(extract('<body></body>', { headers })).toMatchObject({ canonical: 'https://example.com/other', indexabilityReason: 'Canonicalised' });
         const both = extract(`<head><link rel="canonical" href="${PAGE}"></head>`, { headers });
         expect(both).toMatchObject({ canonical: PAGE, indexable: true });
+    });
+
+    it('keeps a noindex from the HTML as served when JavaScript removed it, and adds tags JavaScript added', () => {
+        const served = loadHtml('<head><meta name="robots" content="noindex"></head>');
+        const removed = extractSeo(loadHtml('<head></head>'), PAGE, 200, {}, undefined, served);
+        expect(removed).toMatchObject({ metaRobots: 'noindex', indexable: false, indexabilityReason: 'noindex (meta)' });
+        const added = extractSeo(loadHtml('<head><meta name="robots" content="follow"><meta name="robots" content="nofollow"></head>'), PAGE, 200, {}, undefined, loadHtml('<head><meta name="robots" content="follow"></head>'));
+        expect(added).toMatchObject({ metaRobots: 'follow', metaRobots2: 'nofollow' });
     });
 
     it('reads googlebot meta directives along with robots ones', () => {
@@ -153,6 +199,11 @@ describe('extractSeo: on-page fields', () => {
             amphtml: 'https://example.com/amp/post',
             mobileAlternate: 'https://m.example.com/post',
         });
+    });
+
+    it('reads a mobile alternate from the HTTP Link header when the HTML has none', () => {
+        const link = '<https://m.example.com/fr>; rel="alternate"; hreflang="fr", <https://m.example.com/post>; rel="alternate"; media="only screen and (max-width: 640px)"';
+        expect(extract('<body></body>', { headers: { link } }).mobileAlternate).toBe('https://m.example.com/post');
     });
 
     it('reads next and prev from the HTTP Link header', () => {
@@ -229,15 +280,37 @@ describe('extractSeo: readability', () => {
     });
 });
 
-describe('refreshTarget', () => {
+describe('refreshRedirect', () => {
     it.each([
         ['0; url=/next', `https://example.com/next`],
         ["5;URL='https://other.example/x'", 'https://other.example/x'],
         ['0; url = page2#frag', 'https://example.com/blog/page2'],
-        ['30', PAGE],
+        ['3,/next', 'https://example.com/next'],
+        // A reload, immediate or delayed, isn't a redirect.
+        ['30', ''],
+        ['0', ''],
+        // A delayed refresh to the page itself just reloads it; an immediate one loops, which is a redirect.
+        [`5; url=${PAGE}`, ''],
+        [`0; url=${PAGE}`, PAGE],
+        ['url=/next', ''],
         ['', ''],
     ])('%j -> %j', (content, target) => {
-        expect(refreshTarget(content, PAGE)).toBe(target);
+        expect(refreshRedirect(content, PAGE)).toBe(target);
+    });
+});
+
+describe('googleXRobotsTag', () => {
+    it.each([
+        ['noindex', 'noindex'],
+        ['googlebot: noindex, nofollow', 'noindex, nofollow'],
+        ['otherbot: noindex', ''],
+        ['otherbot: noindex, nofollow', ''],
+        ['unavailable_after: 25 Jun 2010 15:00:00 PST', 'unavailable_after: 25 jun 2010 15:00:00 pst'],
+        // Each header is scoped on its own.
+        ['otherbot: noindex\nnofollow', 'nofollow'],
+        ['bingbot: noindex, googlebot: nofollow', 'nofollow'],
+    ])('%j -> %j', (value, applies) => {
+        expect(googleXRobotsTag(value)).toBe(applies);
     });
 });
 
@@ -247,11 +320,16 @@ describe('extractSeo: indexability', () => {
         { name: 'unknown status (null) is not penalised', status: null, indexable: true, reason: '' },
         { name: '404', status: 404, indexable: false, reason: 'Status 404' },
         { name: '500', status: 500, indexable: false, reason: 'Status 500' },
-        { name: '301', status: 301, indexable: false, reason: 'Redirected' },
+        // A 3xx with a Location is reported as a redirect before extraction; one that gets here (a 304, or no
+        // Location) is just a status.
+        { name: '304', status: 304, indexable: false, reason: 'Status 304' },
+        { name: '301 without a Location', status: 301, indexable: false, reason: 'Status 301' },
         { name: 'meta noindex', html: '<meta name="robots" content="noindex, follow">', indexable: false, reason: 'noindex (meta)' },
         { name: 'meta none', html: '<meta name="robots" content="none">', indexable: false, reason: 'noindex (meta)' },
         { name: 'X-Robots-Tag noindex', xRobots: 'NOINDEX', indexable: false, reason: 'noindex (X-Robots-Tag)' },
         { name: 'X-Robots-Tag none', xRobots: 'none', indexable: false, reason: 'noindex (X-Robots-Tag)' },
+        { name: 'X-Robots-Tag for googlebot', xRobots: 'googlebot: noindex', indexable: false, reason: 'noindex (X-Robots-Tag)' },
+        { name: 'X-Robots-Tag for another bot', xRobots: 'otherbot: noindex', indexable: true, reason: '' },
         { name: 'canonical to another URL', html: '<link rel="canonical" href="https://example.com/other">', indexable: false, reason: 'Canonicalised' },
         { name: 'self-referencing canonical', html: `<link rel="canonical" href="${PAGE}">`, indexable: true, reason: '' },
         // Search engines treat /page and /page/ as different URLs.
@@ -260,6 +338,14 @@ describe('extractSeo: indexability', () => {
         { name: 'googlebot meta noindex', html: '<meta name="googlebot" content="noindex">', indexable: false, reason: 'noindex (meta)' },
         { name: 'meta refresh to another URL', html: '<meta http-equiv="refresh" content="0; url=/elsewhere">', indexable: false, reason: 'Redirected' },
         { name: 'meta refresh that only reloads the page', html: '<meta http-equiv="refresh" content="30">', indexable: true, reason: '' },
+        { name: 'delayed meta refresh to the page itself', html: `<meta http-equiv="refresh" content="5; url=${PAGE}">`, indexable: true, reason: '' },
+        { name: 'immediate meta refresh to itself (a loop)', html: `<meta http-equiv="refresh" content="0; url=${PAGE}">`, indexable: false, reason: 'Redirected' },
+        {
+            name: 'a refresh redirect is checked before noindex',
+            html: '<meta http-equiv="refresh" content="0; url=/elsewhere"><meta name="robots" content="noindex">',
+            indexable: false,
+            reason: 'Redirected',
+        },
         {
             name: 'status is checked before noindex',
             status: 404,

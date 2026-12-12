@@ -30,6 +30,9 @@ type ResponseFields =
 type SeoFields = Omit<PageResult, ResponseFields>;
 
 const clean = (s: string | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
+/** Collapses ASCII whitespace only, as browsers do for `document.title`: a non-breaking space is kept. */
+const collapse = (s: string | undefined) => (s ?? '').replace(/[ \t\n\r\f]+/g, ' ').trim();
+const NOINDEX = /\b(noindex|none)\b/;
 
 // Sentences also end at these, so a heading, list item or table cell without a full stop isn't merged with the next.
 const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
@@ -40,58 +43,68 @@ const BLOCKS = 'address, article, aside, blockquote, br, dd, div, dl, dt, figcap
  * `headers` must have lower-case names; multiple `Set-Cookie` headers are joined with '\n'.
  * `rawHtmlLength` is the length of the HTML as served; Text Ratio is measured against it, not the (possibly
  * JavaScript-grown) parsed document.
+ * `served` is the HTML as served, before JavaScript ran (JS mode): its robots meta tags count too, since Google
+ * keeps a noindex from the raw HTML even when JavaScript removes it.
  */
-export function extractSeo($: CheerioRoot, pageUrl: string, status: number | null, headers: Record<string, string>, rawHtmlLength?: number): SeoFields {
+export function extractSeo(
+    $: CheerioRoot,
+    pageUrl: string,
+    status: number | null,
+    headers: Record<string, string>,
+    rawHtmlLength?: number,
+    served?: CheerioRoot | null,
+): SeoFields {
+    const base = documentBase($, pageUrl);
     // Link elements only count in <head>, as for search engines: a canonical or rel=next in <body> is ignored.
     const href = (selector: string) => {
         const h = $(`head ${selector}`).first().attr('href');
-        return h ? resolveUrl(h, pageUrl) ?? h : '';
+        return h ? resolveUrl(h, base) ?? h : '';
     };
+    // So do meta tags: the parser ends <head> at the first body element or text, and anything after that is in <body>.
+    const headMeta = (name: string) => $(`head meta[name="${name}" i]`).first().attr('content');
 
-    const title = clean($('head > title').first().text());
-    const metaDescription = clean($('meta[name="description" i]').attr('content'));
-    const metaKeywords = clean($('meta[name="keywords" i]').attr('content'));
-    // Googlebot-specific directives apply to Google just like generic robots ones.
-    const robotsTags = $('meta[name="robots" i], meta[name="googlebot" i]')
-        .map((_, el) => clean($(el).attr('content')).toLowerCase())
-        .get();
+    // document.title: the first <title> anywhere (browsers also use one in <body>), but not an inline SVG's.
+    const title = collapse(
+        $('title')
+            .filter((_, el) => $(el).closest('svg').length === 0)
+            .first()
+            .text(),
+    );
+    const metaDescription = collapse(headMeta('description'));
+    const metaKeywords = collapse(headMeta('keywords'));
+    // The served HTML's tags first, then any JavaScript added.
+    const rendered = robotsMetaTags($);
+    const raw = served ? robotsMetaTags(served) : [];
+    const robotsTags = [...raw, ...rendered.filter((t) => !raw.includes(t))];
     const xRobotsTag = headers['x-robots-tag'] ?? '';
     const linkHeader = headers['link'] ?? '';
     // An HTML canonical wins; otherwise one sent as `Link: <url>; rel="canonical"`.
     const canonical = href('link[rel="canonical" i]') || linkHeaderUrl(linkHeader, 'canonical', pageUrl);
+    // Browsers follow a meta refresh wherever it is, so this one isn't limited to <head>.
     const metaRefresh = clean($('meta[http-equiv="refresh" i]').attr('content'));
-    // A refresh (meta tag or HTTP header) to another URL is a redirect; one without a URL just reloads the page.
-    const refreshTo = refreshTarget(metaRefresh, pageUrl) || refreshTarget(headers['refresh'] ?? '', pageUrl);
+    const refreshTo = refreshRedirect(metaRefresh, pageUrl, base) || refreshRedirect(headers['refresh'] ?? '', pageUrl);
 
     const h1s = $('h1');
-    const h1 = clean(h1s.eq(0).text());
-    const h1Second = clean(h1s.eq(1).text());
-    const h2 = clean($('h2').first().text());
+    const h1 = collapse(h1s.eq(0).text());
+    const h1Second = collapse(h1s.eq(1).text());
+    const h2 = collapse($('h2').first().text());
 
     const text = visibleText($);
     const bodyText = clean(text);
-    const words = bodyText ? bodyText.split(' ') : [];
+    // A token without a letter or digit ('&', '-', '|') isn't a word.
+    const words = bodyText ? bodyText.split(' ').filter((w) => /[\p{L}\p{N}]/u.test(w)) : [];
     const sentenceCount = text.split(/[.!?]+(?=\s|$)|\p{Zp}/u).filter((s) => /[\p{L}\p{N}]/u.test(s)).length;
     const htmlLength = rawHtmlLength ?? $.html().length;
 
-    const links = linkTargets(
-        $('a[href]')
-            .map((_, el) => $(el).attr('href')!)
-            .get(),
-        pageUrl,
-    );
+    const links = pageLinks($, pageUrl);
 
     const imagesMissingAlt = $('img').filter((_, el) => !clean($(el).attr('alt'))).length;
 
-    const { indexable, indexabilityReason } = getIndexability(status, robotsTags.join(', '), xRobotsTag.toLowerCase(), canonical, refreshTo, pageUrl);
+    const { indexable, indexabilityReason } = getIndexability(status, robotsTags.join(', '), googleXRobotsTag(xRobotsTag), canonical, refreshTo, pageUrl);
     const flesch = fleschReadingEase(words, sentenceCount);
 
     return {
-        cookies: (headers['set-cookie'] ?? '')
-            .split('\n')
-            .map((c) => c.split('=')[0].trim())
-            .filter(Boolean)
-            .join(', '),
+        cookies: cookieNames(headers['set-cookie'] ?? ''),
         title,
         titleLength: title.length,
         titlePixelWidth: pixelWidth(title, TITLE_FONT_PX),
@@ -118,7 +131,7 @@ export function extractSeo($: CheerioRoot, pageUrl: string, status: number | nul
         httpRelNext: linkHeaderUrl(linkHeader, 'next', pageUrl),
         httpRelPrev: linkHeaderUrl(linkHeader, 'prev', pageUrl),
         amphtml: href('link[rel~="amphtml" i]'),
-        mobileAlternate: href('link[rel~="alternate" i][media]'),
+        mobileAlternate: href('link[rel~="alternate" i][media]') || linkHeaderUrl(linkHeader, 'alternate', pageUrl, 'media'),
         language: clean($('html').attr('lang')),
         indexable,
         indexabilityReason,
@@ -138,30 +151,91 @@ export function extractSeo($: CheerioRoot, pageUrl: string, status: number | nul
 
 /**
  * Splits `<a href>` values into internal (same hostname as the page) and external http(s) targets: absolute, without
- * #fragment, one entry per link. mailto:, tel:, javascript: and unparseable hrefs are dropped.
+ * #fragment, one entry per link. mailto:, tel:, javascript: and unparseable hrefs are dropped. Relative hrefs
+ * resolve against `base` (the page's `<base href>`, if it has one).
  */
-export function linkTargets(hrefs: string[], pageUrl: string): { internal: string[]; external: string[] } {
+export function linkTargets(hrefs: string[], base: string, pageUrl = base): { internal: string[]; external: string[] } {
     const pageHost = new URL(pageUrl).hostname;
     const internal: string[] = [];
     const external: string[] = [];
     for (const h of hrefs) {
-        const abs = resolveUrl(h, pageUrl);
+        const abs = resolveUrl(h, base);
         if (!abs || !/^https?:/.test(abs)) continue;
         (new URL(abs).hostname === pageHost ? internal : external).push(abs);
     }
     return { internal, external };
 }
 
+/** The document's `<a href>` targets, split as linkTargets() does. */
+export function pageLinks($: CheerioRoot, pageUrl: string) {
+    const hrefs = $('a[href]')
+        .map((_, el) => $(el).attr('href')!)
+        .get();
+    return linkTargets(hrefs, documentBase($, pageUrl), pageUrl);
+}
+
+/** The URL relative links resolve against: the first `<base href>`, else the page itself. */
+export function documentBase($: CheerioRoot, pageUrl: string): string {
+    const base = $('base[href]').first().attr('href');
+    return (base && resolveUrl(base, pageUrl)) || pageUrl;
+}
+
+/** Contents of the `<meta name="robots">` and `<meta name="googlebot">` tags in `<head>`, lower-cased. */
+function robotsMetaTags($: CheerioRoot): string[] {
+    // Googlebot-specific directives apply to Google just like generic robots ones.
+    return $('head meta[name="robots" i], head meta[name="googlebot" i]')
+        .map((_, el) => clean($(el).attr('content')).toLowerCase())
+        .get();
+}
+
+/** Names of the cookies in `Set-Cookie` headers joined with '\n', comma-separated. */
+export function cookieNames(setCookie: string): string {
+    return setCookie
+        .split('\n')
+        .map((c) => c.split('=')[0].trim())
+        .filter(Boolean)
+        .join(', ');
+}
+
+/**
+ * The part of an X-Robots-Tag value that applies to Google, lower-cased: directives without a user-agent prefix and
+ * those after `googlebot:`. `otherbot: noindex` names another crawler, and applies until the next prefix. Multiple
+ * headers arrive joined with '\n' or ','; a prefix only lasts to the end of its own header.
+ */
+export function googleXRobotsTag(value: string): string {
+    // These directives have a colon of their own, so they aren't user-agent prefixes.
+    const OWN_COLON = /^(unavailable_after|max-snippet|max-image-preview|max-video-preview)$/i;
+    const applies: string[] = [];
+    for (const header of value.split('\n')) {
+        let forGoogle = true;
+        for (const part of header.split(',')) {
+            const prefixed = /^\s*([a-z0-9_-]+)\s*:\s*(.*)$/i.exec(part);
+            if (prefixed && !OWN_COLON.test(prefixed[1])) {
+                forGoogle = prefixed[1].toLowerCase() === 'googlebot';
+                if (forGoogle) applies.push(prefixed[2]);
+            } else if (forGoogle) {
+                applies.push(part);
+            }
+        }
+    }
+    return applies.join(',').toLowerCase();
+}
+
 /** The page's visible body text as one whitespace-collapsed string. */
 export const contentText = ($: CheerioRoot) => clean(visibleText($));
 
 /**
- * Body text without scripts and styles. A paragraph separator (U+2029) follows each block element: unlike '\n'
- * it doesn't occur in ordinary source formatting, and `clean()` still treats it as whitespace.
+ * Body text a visitor sees: no scripts, styles or `<title>` (one in the body isn't shown), and nothing hidden with
+ * the `hidden` attribute or an inline `display: none`. Stylesheets aren't evaluated, so text they hide still counts.
+ * A paragraph separator (U+2029) follows each block element: unlike '\n' it doesn't occur in ordinary source
+ * formatting, and `clean()` still treats it as whitespace.
  */
 function visibleText($: CheerioRoot): string {
     const body = $('body').clone();
-    body.find('script, style, noscript, template').remove();
+    body.find('script, style, noscript, template, title, [hidden]').remove();
+    body.find('[style]')
+        .filter((_, el) => /display\s*:\s*none/i.test($(el).attr('style') ?? ''))
+        .remove();
     body.find(BLOCKS).after(PARAGRAPH_SEPARATOR);
     return body.text();
 }
@@ -198,11 +272,16 @@ function readabilityBand(score: number): string {
     return 'Very Hard';
 }
 
-/** First URL in an HTTP `Link` header whose rel includes `rel`, e.g. `<https://a/2>; rel="next"`. */
-function linkHeaderUrl(header: string, rel: string, base: string): string {
+/**
+ * First URL in an HTTP `Link` header whose rel includes `rel`, e.g. `<https://a/2>; rel="next"`. With `param`, only
+ * an entry that also has that parameter counts (a mobile alternate is `rel="alternate"` with a `media`).
+ */
+function linkHeaderUrl(header: string, rel: string, base: string, param?: string): string {
     for (const [, url, params] of header.matchAll(/<([^>]*)>([^<]*)/g)) {
         const rels = /;\s*rel\s*=\s*"?([^";]+)"?/i.exec(params)?.[1].toLowerCase().split(/\s+/) ?? [];
-        if (rels.includes(rel)) return resolveUrl(url, base) ?? url;
+        if (!rels.includes(rel)) continue;
+        if (param && !new RegExp(`;\\s*${param}\\s*=`, 'i').test(params)) continue;
+        return resolveUrl(url, base) ?? url;
     }
     return '';
 }
@@ -229,26 +308,36 @@ export function detectBotProtection(status: number | null, headers: Record<strin
     return null;
 }
 
+/**
+ * Indexability, checked in this order: a refresh redirect, a non-2xx status, meta noindex, X-Robots-Tag noindex (only
+ * the part for Google), canonical. A 3xx that reaches extraction has no usable Location (a 304, or a 301 without
+ * one), so it is just a status: real HTTP redirects are reported before extraction.
+ */
 function getIndexability(status: number | null, metaRobots: string, xRobots: string, canonical: string, refreshTo: string, pageUrl: string) {
     const self = resolveUrl(pageUrl, pageUrl) ?? pageUrl;
-    if (status !== null && status >= 300 && status < 400) return { indexable: false, indexabilityReason: 'Redirected' };
+    if (refreshTo) return { indexable: false, indexabilityReason: 'Redirected' };
     if (status !== null && (status < 200 || status >= 300)) return { indexable: false, indexabilityReason: `Status ${status}` };
-    if (metaRobots.includes('noindex') || metaRobots.includes('none')) return { indexable: false, indexabilityReason: 'noindex (meta)' };
-    if (xRobots.includes('noindex') || xRobots.includes('none')) return { indexable: false, indexabilityReason: 'noindex (X-Robots-Tag)' };
-    if (refreshTo && refreshTo !== self) return { indexable: false, indexabilityReason: 'Redirected' };
+    if (NOINDEX.test(metaRobots)) return { indexable: false, indexabilityReason: 'noindex (meta)' };
+    if (NOINDEX.test(xRobots)) return { indexable: false, indexabilityReason: 'noindex (X-Robots-Tag)' };
     // Exact comparison, as search engines do: /page and /page/ are different URLs.
     if (canonical && canonical !== self) return { indexable: false, indexabilityReason: 'Canonicalised' };
     return { indexable: true, indexabilityReason: '' };
 }
 
 /**
- * Where a refresh directive (`<meta http-equiv="refresh">` content or a `Refresh` header) sends the browser:
- * the absolute URL after `url=`, the page itself for a plain reload ('5'), or '' if there's no directive.
+ * Where a refresh directive (`<meta http-equiv="refresh">` content or a `Refresh` header) redirects to: the absolute
+ * URL after the delay, or '' if it isn't a redirect. A plain reload ('5') isn't one, and neither is a delayed refresh
+ * to the page itself (it reloads the page); an immediate refresh to itself is, since it loops.
+ * `base` is what a relative URL resolves against (the page's `<base href>` for a meta refresh).
  */
-export function refreshTarget(content: string, pageUrl: string): string {
-    if (!content.trim()) return '';
-    const url = /url\s*=\s*['"]?([^'"]*)/i.exec(content)?.[1].trim();
-    return resolveUrl(url || pageUrl, pageUrl) ?? '';
+export function refreshRedirect(content: string, pageUrl: string, base = pageUrl): string {
+    const directive = /^\s*(\d+(?:\.\d*)?)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*))?$/is.exec(content);
+    const target = directive?.[2]?.trim().replace(/^['"]|['"]$/g, '');
+    if (!target) return '';
+    const url = resolveUrl(target, base);
+    if (!url) return '';
+    const reload = url === resolveUrl(pageUrl, pageUrl) && Number(directive![1]) > 0;
+    return reload ? '' : url;
 }
 
 /** Absolute URL without #fragment, or null if `href` can't be parsed. */

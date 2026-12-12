@@ -112,10 +112,19 @@ describe('analyseCrawl: near duplicates', () => {
 });
 
 describe('minhashSignature', () => {
-    it('needs at least 5 words, ignoring case and punctuation', () => {
-        expect(minhashSignature('one two three four')).toBeNull();
-        const a = minhashSignature('One, two; three four five!')!;
-        expect(signatureSimilarity(a, minhashSignature('one two three four five')!)).toBe(1);
+    it('needs at least 3 words, ignoring case and punctuation', () => {
+        expect(minhashSignature('one two')).toBeNull();
+        const a = minhashSignature('One, two; three!')!;
+        expect(signatureSimilarity(a, minhashSignature('one two three')!)).toBe(1);
+    });
+
+    it('measures short texts exactly, so a template page just under 90% alike is not a near duplicate', () => {
+        // 30 words, the last 2 changed: each text has 28 shingles, 26 of them shared, 30 in all.
+        const base = Array.from({ length: 30 }, (_, i) => `w${i}`);
+        const changed = [...base.slice(0, 28), 'other', 'ending'].join(' ');
+        const similarity = signatureSimilarity(minhashSignature(base.join(' '))!, minhashSignature(changed)!);
+        expect(similarity).toBe(26 / 30);
+        expect(analyseCrawl([page('/a', [], { signature: minhashSignature(base.join(' ')) }), page('/b', [], { signature: minhashSignature(changed) })])[U('/a')].nearDuplicates).toBe(0);
     });
 
     it('estimates text overlap: identical 1, unrelated about 0, half-shared in between', () => {
