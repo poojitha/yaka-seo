@@ -12,7 +12,7 @@ interface Props {
     crawled: number;
     onStop: () => void;
     onContinue: () => void;
-    /** Leave the screen; App also stops the crawl if it is still running. */
+    /** Leave for the results screen; a running crawl keeps going (Stop is separate). */
     onClose: () => void;
 }
 
@@ -37,7 +37,7 @@ export function CrawlingScreen({ startUrl, maxPages, progress, currentUrl, crawl
                 type="button"
                 className="close"
                 onClick={onClose}
-                title={done || status === 'stopping' ? 'Close' : 'Stop the crawl and close'}
+                title={done || status === 'stopping' ? 'Close' : 'Close (the crawl keeps running)'}
                 aria-label="Close"
             >
                 <X size={20} />

@@ -21,7 +21,7 @@ export interface PageResult {
     /** 'HTTP Redirect', 'HTTP Refresh Redirect', 'Meta Refresh Redirect' or 'JavaScript Redirect' when `redirectUrl` is set, else ''. */
     redirectType: string;
     status: number | null;
-    /** Standard reason phrase for `status`, e.g. 'Not Found'. */
+    /** Reason phrase the server sent for `status` (custom ones included), else the standard one, e.g. 'Not Found'. */
     statusText: string;
     contentType: string | null;
     /** HTTP protocol version: '1.1', '2' or '3'. */
@@ -31,7 +31,7 @@ export interface PageResult {
     /** Names of the cookies set by `Set-Cookie` response headers, comma-separated. */
     cookies: string;
     depth: number;
-    /** Non-empty path segments: '/' is 0, '/blog/post' is 2. */
+    /** Directories in the path: '/' and '/page' are 0, '/blog/post' is 1, '/blog/post/' is 2. */
     folderDepth: number;
     responseTimeMs: number | null;
     /** ISO 8601 time the page was processed. */
@@ -75,7 +75,7 @@ export interface PageResult {
     h2Length: number;
     h2Count: number;
     canonical: string;
-    /** First and second `<meta name="robots">` tags; indexability considers both. */
+    /** First and second `<meta name="robots">` or `<meta name="googlebot">` tags; indexability considers both. */
     metaRobots: string;
     metaRobots2: string;
     /** `X-Robots-Tag` response header. */
@@ -101,7 +101,7 @@ export interface PageResult {
     avgWordsPerSentence: number | null;
     /** Flesch reading ease (English formula): higher is easier; 60-70 is plain English. null when the page has no text. */
     fleschReadingEase: number | null;
-    /** Band for `fleschReadingEase`, e.g. 'Normal' or 'Difficult'. */
+    /** Band for `fleschReadingEase`, e.g. 'Normal' or 'Fairly Hard'. */
     readability: string;
     /** Visible text characters as a percentage of the HTML's characters. */
     textRatio: number;

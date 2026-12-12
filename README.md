@@ -31,16 +31,18 @@ Enter a URL and Yaka|SEO crawls the site. It records each page's status code, ti
 - **Stays on the start URL's hostname.**
 - **User-Agent setting:** a generated real-browser (Chrome) fingerprint (default), or a custom string.
 - **Records 4xx/5xx pages and failures** as rows instead of silently dropping them. Bot-protection blocks and challenge pages (Akamai, Cloudflare) are flagged as **Blocked** instead of being reported as real pages.
-- **Issue filters:** errors, redirects, non-indexable, missing or long titles, missing or long meta descriptions, missing or multiple H1s, thin content, and images missing alt text.
+- **Issue filters:** errors, redirects, non-indexable, missing or long titles (characters and pixel width), missing or long meta descriptions (characters and pixel width), missing or multiple H1s, thin content, near duplicates, and images missing alt text.
 - **Results table:** sortable and searchable, and it only renders visible rows, so it stays fast on large crawls.
 - **Details panel** showing every field for the selected URL.
-- **Dashboard** (toolbar button, next to Stop / New crawl). Clicking an issue, band or section opens the table filtered to it.
+- **Dashboard** (toolbar button, next to Stop / New crawl). Clicking an issue, band or section opens the table filtered to it (except the root `/` section, which is plain text).
+  - **Summary tiles:** URLs crawled, indexable, 4xx / 5xx / failed, average response time, page weight and CO2.
   - **Site health** (0–100): the share of URLs with no error-level issue, with the number of URLs that have errors, warnings and notices. Every issue filter has a severity (`filters.ts`).
   - **Issues by severity**: every issue found, grouped into errors, warnings and notices.
   - **Crawlability & indexing**: status codes, indexability, redirect health (types, chains, loops, redirects to an error), canonical health (self-referencing, canonicalised, missing, pointing at a non-200 URL), crawl depth, content types.
   - **Content**: duplicates (exact by hash, near duplicates, duplicate titles / descriptions / H1s across indexable pages), title and description fit (missing / too short / good / too wide), word count, readability, freshness (`Last-Modified` age).
   - **Site structure**: sections by first folder (URLs, errors, non-indexable, response time), internal linking (distinct linking pages, weakly linked pages), JavaScript dependency (JS mode only), top pages by link score.
   - **Performance, sustainability & setup**: response time, page weight and compression, carbon rating, slowest pages, and a technical checklist (HTTPS, HTTP/2+, `lang`, canonical tags, compression, cookies, AMP, mobile alternates).
+  - **Customize** hides and shows panels (each panel also has its own hide button, and **Show all** brings them all back). The choice is saved in `localStorage` under `yaka-seo.dashboard.hidden`.
   - The issue dropdown above the table includes the dashboard-only checks (duplicates, redirect chains, canonicals, short titles, slow pages…), which don't get a filter card.
 - **CSV export** of the current filtered view. The file includes a UTF-8 BOM so Excel reads it correctly.
 - **Light and dark theme** that follows your OS setting.
@@ -191,7 +193,11 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 
 ```
 ┌──────────────────────────── Renderer process (Chromium, React UI) ─────────────────────────┐
-│  App.tsx ─────────── crawl form, filter tabs, search, details panel, status bar            │
+│  App.tsx ─────────── screen switching, results toolbar, issue dropdown, search, details    │
+│  StartScreen.tsx ─── crawl form (URL + settings)                                           │
+│  CrawlingScreen.tsx  progress while crawling                                               │
+│  Dashboard.tsx ───── health score, charts, checklist (hideable panels)                     │
+│  FilterCards.tsx ─── issue filter cards                                                    │
 │  ResultsTable.tsx ── sortable table that only draws visible rows                           │
 │  filters.ts ──────── issue rules (4xx, missing title, multiple H1, …)                      │
 │                         │  window.api.startCrawl() / onResults() / onProgress()            │
@@ -209,12 +215,13 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │     │                                                                                      │
 │     ▼                                                                                      │
 │  crawler.ts (SiteCrawler)                                                                  │
-│     ├─ CheerioCrawler ──── HTTP + HTML parse (fast)                                        │
+│     ├─ LenientCheerioCrawler ─ HTTP + HTML parse (fast)                                    │
 │     └─ PlaywrightCrawler ─ headless Chromium, runs JavaScript (slower)                     │
 │        shared: RequestQueue · robots.txt · page/depth limits · error handling              │
 │     │                                                                                      │
 │     ▼                                                                                      │
 │  extract.ts ── parsed page ($) → SEO fields                                                │
+│  analysis.ts ─ post-crawl: inlinks, link score, near duplicates                            │
 │  csv.ts ────── results → CSV                                                               │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -227,13 +234,13 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 2. **Dispatch (main):** `index.ts` checks that the call came from the app window and validates the options with `parseCrawlOptions()`. Invalid options reject the call, and the UI shows the message as a failed crawl. It then calls `SiteCrawler.run()` **without awaiting it**, so the IPC call returns immediately. Results arrive through a callback and are **buffered**. Every 250 ms the buffer is flushed to the renderer as a `crawl:results` event, along with a `crawl:progress` update. This stops fast crawls from flooding the UI with one message per page.
 3. **Crawl setup (`crawler.ts`):**
    - A new `Configuration({ persistStorage: false })` and a uniquely named `RequestQueue` are created for **each** crawl.
-   - The crawler is chosen from `renderJs`: `CheerioCrawler` or `PlaywrightCrawler`.
+   - The crawler is chosen from `renderJs`: `LenientCheerioCrawler` (a `CheerioCrawler` subclass that reads an unknown charset as UTF-8, as browsers do, instead of failing the request) or `PlaywrightCrawler`.
    - Shared options: `maxRequestsPerCrawl`, `maxCrawlDepth`, `maxConcurrency`, `respectRobotsTxtFile`, `useSessionPool: false`, one retry.
 4. **Per page:**
    - A `preNavigationHooks` hook records the start time, which is used for response time.
    - The mode-specific `requestHandler` gets the status and headers from its own response type. For example, Cheerio has `response.statusCode` and Playwright has `response.status()`.
-   - It then calls the shared `handlePage()`. If `detectBotProtection()` recognizes a CDN block or challenge page, the row is reported as blocked and its links are ignored. Otherwise it runs `extractSeo()`, reports the row, and adds same-hostname links to the queue (only if the status is below 400). A 4xx/5xx page's content isn't analysed at all (title, meta tags, word count and outlinks stay blank): the error page says nothing about the URL's real content.
-5. **Failures:** timeouts, DNS errors and similar go to `failedRequestHandler` and appear as rows with `error` set. A linked file that isn't HTML (an image, a PDF, a 204 with no body) is not a failure: it's reported like a page with an empty document, so it gets its status, headers, size and any header directives (X-Robots-Tag, `Link` canonical). In JS mode, anything the browser can't show as a page (a download, a 204/205/304/407, a redirect loop) fails navigation; those URLs are fetched once over plain HTTP instead, with no retry in the browser. So are `http://` URLs of a host that sent HSTS earlier in the crawl: Chromium would otherwise upgrade them to https itself and report a 307 the server never sent.
+   - It then calls the shared `handlePage()`. A 3xx is reported first as a redirect row with no content, its next hop is queued, and nothing else runs. Otherwise, if `detectBotProtection()` recognizes a CDN block or challenge page, the row is reported as blocked and its links are ignored. Otherwise it runs `extractSeo()`, reports the row, and adds same-hostname `<a href>` links to the queue (only if the status is below 400). The target of a `Refresh` header or a blocked JavaScript navigation is queued whatever the status, so a 4xx/5xx page that redirects this way still leads to its target. A 4xx/5xx page's content isn't analysed at all (title, meta tags, word count and outlinks stay blank): the error page says nothing about the URL's real content.
+5. **Failures:** timeouts, DNS errors and similar go to `failedRequestHandler` and appear as rows with `error` set. In fast mode, a failure after a redirect (a redirect loop gives up after too many hops) is reported as that redirect instead, and its next hop is queued. A linked file that isn't HTML (an image, a PDF, a 204 with no body) is not a failure: it's reported like a page with an empty document, so it gets its status, headers, size and any header directives (X-Robots-Tag, `Link` canonical). Fast mode is the exception for XML: a `Content-Type` containing `xml` (including XHTML) keeps Crawlee's parsed document, while JS mode gives XML an empty document and treats XHTML as HTML. A typical sitemap or feed has no HTML-named elements, so its fields are blank either way. In JS mode, anything the browser can't show as a page (a download, a 204/205/304/407, a redirect loop, a page that crashes the renderer) fails navigation; those URLs are fetched once over plain HTTP instead, with no retry in the browser. Audio and video responses are fetched the same way, since Chromium's media player never finishes loading them. So are `http://` URLs of a host that sent HSTS earlier in the crawl: Chromium would otherwise upgrade them to https itself and report a 307 the server never sent.
 6. **UI update (renderer):** each batch is appended to the React state. The filter counts, filtered view and search are recalculated with `useMemo`.
 7. **Post-crawl analysis:** while crawling, `crawler.ts` keeps each page's internal link targets, its JS-only links and a MinHash fingerprint of its text in main (they're never sent to the UI). When the crawl ends, finished or stopped, `analyseCrawl()` in `analysis.ts` works out inlinks, % of Total, link score (PageRank) and near duplicates for every page. `SiteCrawler.run()` resolves with the result, and main sends it as one `crawl:analysis` event after the last results and before the final status. The renderer merges it into the rows; until then those columns are empty.
 8. **Stop and quit:**
@@ -256,12 +263,15 @@ StartScreen.submit()                                  renderer/src/StartScreen.t
                  ├─ preNavigationHooks                main/crawler.ts                record startedAt; set User-Agent (Cheerio)
                  ├─ requestHandler                    main/crawler.ts                collect status, headers, body → PageResponse
                  │   └─ handlePage()                  main/crawler.ts
+                 │       ├─ redirectResult()          main/crawler.ts                3xx → redirect row, enqueueTarget(next hop), stop here
                  │       ├─ detectBotProtection()     main/extract.ts                block/challenge page → errorResult() row, stop here
                  │       ├─ baseResult()              main/crawler.ts                url, depth, timing, timestamp
                  │       ├─ extractSeo()              main/extract.ts                on-page SEO fields + indexability
                  │       ├─ onPage(row)               main/index.ts                  push row into buffer
-                 │       └─ enqueueLinks()            (Crawlee)                      same-hostname links back into the queue (status < 400)
+                 │       ├─ enqueueLinks()            (Crawlee)                      same-hostname links back into the queue (status < 400)
+                 │       └─ enqueueTarget()           main/crawler.ts                Refresh / JS redirect target (any status)
                  └─ failedRequestHandler              main/crawler.ts                network failure → errorResult() row
+                                                                                     (fast mode, after a redirect: redirectResult() + next hop)
 
 flush() every 250 ms                                  main/index.ts                  webContents.send('crawl:results' / 'crawl:progress')
  └─ subscribe() listeners                             preload/index.ts               call the onResults / onProgress callbacks
@@ -285,21 +295,21 @@ Crawlee's `RequestQueue` is the list of URLs still to visit.
 By default Crawlee shares one queue for the whole process and saves it to `./storage`. That would make a second crawl think every URL had already been visited. A separate `Configuration` and queue per crawl prevents this. `CRAWLEE_STORAGE_DIR` is also pointed at Electron's `userData` folder so nothing is written to the working directory.
 
 **One extraction path for both modes.**
-Both crawlers produce a Cheerio `$`: Cheerio mode parses the HTML directly, and Playwright mode uses `parseWithCheerio()` on the rendered page. That means `extract.ts` is written once and gives the same results in both modes.
+Both crawlers produce a Cheerio `$`, and `extract.ts` is written once for both. Playwright mode uses `parseWithCheerio()` on the rendered page. Cheerio mode re-parses the HTML with Cheerio's HTML5 parser, because the htmlparser2 tree Crawlee builds differs from a browser's (no implied `<body>` around bare text, and a `<div>` inside `<head>` doesn't end the head). A response with no `Content-Type` is sniffed for HTML in both modes, as a browser would. The one difference is XML, which Cheerio mode parses and JS mode doesn't (see **Failures** above).
 
 **HTTP errors are data, not exceptions.**
 - Cheerio mode passes `ignoreHttpErrorStatusCodes` (400–599), so 4xx/5xx pages reach the normal handler with a status code instead of being retried and failed.
 - In Playwright mode, turning off the session pool has the same effect.
 
 **Crawl limits come from Crawlee.**
-`maxCrawlDepth`, `respectRobotsTxtFile` and `maxRequestsPerCrawl` are Crawlee features, so there's no custom depth counting or robots.txt parsing.
+`maxCrawlDepth`, `respectRobotsTxtFile` and `maxRequestsPerCrawl` are Crawlee features, so there's no robots.txt parsing of our own. Two small exceptions: Crawlee checks robots.txt before the depth limit and only reports which URL it skipped, so `crawler.ts` records each linked URL's depth (`linkDepths`) to give a blocked row its depth and to leave out blocked URLs past the limit; and `report()` caps the rows at max pages itself, since Crawlee only counts the URLs it fetches.
 
 **The UI only renders visible rows.**
-`ResultsTable` gives every row a fixed height (28 px) and only draws the rows in view, plus a small buffer. A `ResizeObserver` tracks the viewport height. There are no extra dependencies.
+`ResultsTable` gives every row a fixed height (34 px) and only draws the rows in view, plus a small buffer. A `ResizeObserver` tracks the viewport height. There are no extra dependencies.
 
 **Security.**
 - `contextIsolation` and `sandbox` are on. The window denies popups and navigation away from the app.
-- The renderer can only reach the five functions in `window.api`, typed by `ScreamingApi`.
+- The renderer can only reach the six functions in `window.api` (`startCrawl`, `stopCrawl`, `exportCsv`, `onResults`, `onProgress`, `onAnalysis`), typed by `ScreamingApi`.
 - Main accepts IPC calls only from the app window's top frame, and validates payloads instead of trusting their TypeScript types: start URLs must be http(s), limits must be whole numbers in range, and the User-Agent can't contain control characters.
 - CSV export prefixes crawled text that starts with `=`, `+`, `-`, `@`, tab or CR with `'`, so a malicious page title can't run as a formula in Excel or Google Sheets.
 - `index.html` has a Content-Security-Policy that blocks outside scripts.
@@ -335,8 +345,10 @@ ScreamingAI/
 │   │   ├── carbon.ts         # CO2 per page view and carbon rating (Sustainable Web Design Model v4)
 │   │   ├── pixel-width.ts    # title/description width in search results, from arial-widths.ts
 │   │   ├── arial-widths.ts   # Arial character widths, generated by scripts/generate-arial-widths.mjs
+│   │   ├── html.ts           # loadHtml(): Crawlee's own Cheerio copy, HTML5 parser
 │   │   ├── csv.ts            # CSV serialisation (formula-safe)
-│   │   └── validate.ts       # checks CrawlOptions received over IPC
+│   │   ├── validate.ts       # checks CrawlOptions received over IPC
+│   │   └── env.d.ts          # electron-vite Node types
 │   ├── preload/
 │   │   ├── index.ts          # contextBridge → window.api
 │   │   └── index.d.ts        # types window.api for the renderer
@@ -344,9 +356,11 @@ ScreamingAI/
 │       ├── index.html
 │       └── src/
 │           ├── main.tsx      # React entry
-│           ├── App.tsx       # screen switching, results toolbar, filter tabs, details, status bar
+│           ├── App.tsx       # screen switching, results toolbar, issue dropdown, details, status bar
 │           ├── StartScreen.tsx     # URL + crawl settings
 │           ├── CrawlingScreen.tsx  # spinner, current URL, progress, Continue
+│           ├── Dashboard.tsx       # results dashboard: health, charts, checklist, hideable panels
+│           ├── FilterCards.tsx     # issue filter cards
 │           ├── ResultsTable.tsx
 │           ├── filters.ts    # issue filter definitions
 │           ├── styles.css    # light/dark theme
@@ -364,7 +378,7 @@ ScreamingAI/
 | I want to… | Edit |
 |---|---|
 | Add a new SEO field | `PageResult` in `src/shared/types.ts`, `extractSeo()` in `src/main/extract.ts`, `errorResult()` in `src/main/crawler.ts`, and optionally a column in `ResultsTable.tsx` |
-| Add a new issue filter | `FILTERS` in `src/renderer/src/filters.ts` |
+| Add a new issue filter | `ISSUES` in `src/renderer/src/filters.ts` (with a `severity`; `FILTERS` is built from it) |
 | Change crawl behaviour (scope, retries, headers) | `shared` options in `src/main/crawler.ts` |
 | Add a new IPC call | `ScreamingApi` and a channel in `IPC` in `types.ts`, then `preload/index.ts` and an `ipcMain.handle` in `main/index.ts` that calls `checkSender()` and validates its payload |
 
@@ -374,9 +388,9 @@ ScreamingAI/
 
 | Field | Description |
 |---|---|
-| `url`, `urlEncoded` | Requested URL, and its percent-encoded form |
-| `redirectUrl`, `redirectType` | Where the URL redirects to, and how: `HTTP Redirect` (a 3xx, reported as its own row with no page content), `HTTP Refresh Redirect` (`Refresh` header), `Meta Refresh Redirect` or `JavaScript Redirect` (JS mode). This is the next hop: each hop of a chain, and the final page, are crawled as their own rows. A redirect loop is reported as a redirect to itself (JS mode: an error, since the browser refuses to load it). |
-| `status`, `statusText` | HTTP status code (`null` if the request failed) and its standard reason phrase (`Not Found`) |
+| `url`, `urlEncoded` | Requested URL, normalised and percent-encoded, without any `#fragment`. The two are always identical. |
+| `redirectUrl`, `redirectType` | Where the URL redirects to, and how: `HTTP Redirect` (a 3xx, reported as its own row with no page content), `HTTP Refresh Redirect` (`Refresh` header), `Meta Refresh Redirect` or `JavaScript Redirect` (JS mode). This is the next hop: each hop of a chain, and the final page, are crawled as their own rows. In a redirect loop each URL gets a redirect row pointing at its next hop (a URL that redirects to itself points at itself), in both modes. |
+| `status`, `statusText` | HTTP status code (`null` if the request failed) and the reason phrase the server sent, custom ones included, or the standard one if it sent none (`Not Found`) |
 | `contentType` | `Content-Type` response header |
 | `httpVersion` | Protocol version: `1.1`, `2` or `3` |
 | `lastModified` | `Last-Modified` response header |
@@ -405,7 +419,7 @@ ScreamingAI/
 | `httpRelNext`, `httpRelPrev` | Pagination links from the HTTP `Link` header |
 | `amphtml`, `mobileAlternate` | `<link rel="amphtml">` and `<link rel="alternate" media="...">` URLs |
 | `language` | `<html lang>` |
-| `indexable`, `indexabilityReason` | `false` with a reason: `Redirected` (3xx, or a refresh or JavaScript redirect to another URL), `Status 404` and other non-2xx statuses, `noindex (meta)` (robots or googlebot tag), `noindex (X-Robots-Tag)`, `Canonicalised`, or `Blocked by robots.txt` (never requested: no status, and `statusText` says the same) |
+| `indexable`, `indexabilityReason` | `false` with a reason: `Redirected` (3xx, or a refresh or JavaScript redirect to another URL), `Status 404` and other non-2xx statuses, `noindex (meta)` (robots or googlebot tag), `noindex (X-Robots-Tag)`, `Canonicalised`, `Blocked by robots.txt` (never requested: no status, and `statusText` says the same), `Blocked` (a bot-protection block or challenge page) or `Error` (the request failed) |
 | `wordCount` | Words in body text (scripts and styles excluded) |
 | `sentenceCount`, `avgWordsPerSentence` | Sentences end at `.`, `!`, `?` and at block elements such as headings, list items and cells |
 | `fleschReadingEase`, `readability` | Flesch reading ease (English formula, higher is easier) capped to 0-100, and its band: Very Easy, Easy, Fairly Easy, Normal, Fairly Hard, Hard, Very Hard |
@@ -414,6 +428,7 @@ ScreamingAI/
 | `externalLinks`, `uniqueExternalLinks` | Links to other hostnames: all, and distinct URLs |
 | `uniqueJsOutlinks`, `uniqueExternalJsOutlinks` | Distinct internal/external link targets in the rendered page that aren't in the HTML as served (JS mode; the served HTML is parsed with the browser's `DOMParser`). Always 0 in fast HTML mode. |
 | `imagesMissingAlt` | `<img>` elements with no or empty `alt` |
+| `error` | First line of the error message for failed requests |
 
 **Post-crawl fields.** These need the whole crawl, so they're empty while it runs and filled in when it ends (finished or stopped).
 
@@ -424,7 +439,6 @@ ScreamingAI/
 | `percentOfTotal` | `uniqueInlinks` as a percentage of the crawl's 200 HTML pages |
 | `linkScore` | 0–100. PageRank (damping 0.85) over the internal link graph of crawled pages, scaled `100 × log10(1 + 9 × rank / best rank)`, so the best-linked page is 100. Comparable with the link scores of other SEO crawlers, but not identical, since their scaling isn't public. |
 | `nearDuplicates`, `closestNearDuplicate`, `closestNearDuplicateSimilarity` | Pages whose body text is at least 90% similar (MinHash over 5-word shingles, 128 hashes, LSH so pages aren't all compared pairwise), the most similar one, and its similarity in percent. Only indexable pages with at least 5 words are checked; others have `nearDuplicates` null. |
-| `error` | First line of the error message for failed requests |
 
 ---
 
