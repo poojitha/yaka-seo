@@ -93,6 +93,15 @@ describe('extractSeo: on-page fields', () => {
         expect(extract('<body><p>& * # @ ! % ^ ( ) - + = | ~</p></body>').wordCount).toBe(0);
     });
 
+    it('reads a page of 100,000 sibling elements quickly', () => {
+        // Removing or inserting nodes per element was quadratic here: this took several seconds and froze the crawl.
+        const html = `<body><p hidden>gone</p>${'<div>a</div><span hidden>b</span>'.repeat(100_000)}</body>`;
+        const started = Date.now();
+        const r = extract(html);
+        expect(r.wordCount).toBe(100_000);
+        expect(Date.now() - started).toBeLessThan(3000);
+    });
+
     it('reports zero words for an empty body', () => {
         expect(extract('<body>   </body>').wordCount).toBe(0);
     });

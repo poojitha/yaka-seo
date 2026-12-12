@@ -36,7 +36,7 @@ const NOINDEX = /\b(noindex|none)\b/;
 
 // Sentences also end at these, so a heading, list item or table cell without a full stop isn't merged with the next.
 const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
-const BLOCKS = 'address, article, aside, blockquote, br, dd, div, dl, dt, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, td, th, tr, ul';
+const BLOCK_TAGS = new Set('address article aside blockquote br dd div dl dt figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table td th tr ul'.split(' '));
 
 /**
  * Pulls the on-page SEO fields out of a parsed HTML document and its response headers.
@@ -231,14 +231,42 @@ export const contentText = ($: CheerioRoot) => clean(visibleText($));
  * formatting, and `clean()` still treats it as whitespace.
  */
 function visibleText($: CheerioRoot): string {
-    const body = $('body').clone();
-    body.find('script, style, noscript, template, title, [hidden]').remove();
-    body.find('[style]')
-        .filter((_, el) => /display\s*:\s*none/i.test($(el).attr('style') ?? ''))
-        .remove();
-    body.find(BLOCKS).after(PARAGRAPH_SEPARATOR);
-    return body.text();
+    // One read-only walk. Removing elements and inserting separators with Cheerio splices the parent's child array
+    // each time, which is quadratic in siblings: a page of 100,000 empty divs took minutes and froze the crawl.
+    const body = $('body').get(0) as unknown as DomNode | undefined;
+    if (!body?.children) return '';
+    const parts: string[] = [];
+    // An explicit stack, not recursion, so deeply nested markup can't overflow the call stack.
+    const stack: (DomNode | string)[] = body.children.slice().reverse();
+    while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (typeof node === 'string' || node.type === 'text') {
+            parts.push(typeof node === 'string' ? node : (node.data ?? ''));
+            continue;
+        }
+        if (node.type === 'comment' || !node.children) continue;
+        if (node.name !== undefined) {
+            if (INVISIBLE_TAGS.has(node.name) || isHidden(node.attribs ?? {})) continue;
+            // Pushed first, so it comes out after the element's content.
+            if (BLOCK_TAGS.has(node.name)) stack.push(PARAGRAPH_SEPARATOR);
+        }
+        for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+    }
+    return parts.join('');
 }
+
+/** The parts of a parsed (domhandler) node that visibleText() reads. */
+interface DomNode {
+    type: string;
+    name?: string;
+    data?: string;
+    attribs?: Record<string, string>;
+    children?: DomNode[];
+}
+
+const INVISIBLE_TAGS = new Set(['script', 'style', 'noscript', 'template', 'title']);
+const isHidden = (attribs: Record<string, string>) =>
+    'hidden' in attribs || /display\s*:\s*none/i.test(attribs.style ?? '');
 
 /** Standard Flesch reading ease. The formula and syllable counting are English-specific. */
 function fleschReadingEase(words: string[], sentences: number): number | null {
