@@ -1,10 +1,11 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
-import { IPC, type CrawlProgress, type PageResult } from '@shared/types';
+import { IPC, type CrawlOptions, type CrawlProgress, type PageLink, type PageResult } from '@shared/types';
 import { SiteCrawler } from './crawler';
 import { toCsv } from './csv';
-import { parseCrawlOptions } from './validate';
+import { CrawlStore } from './store';
+import { parseCrawlOptions, parseLinkQuery } from './validate';
 // electron-vite copies ?asset imports into out/ and resolves them to a file path at runtime.
 import icon from '../../resources/icon.png?asset';
 
@@ -17,6 +18,10 @@ const crawler = new SiteCrawler();
 let mainWindow: BrowserWindow | null = null;
 /** State of the crawl in progress, shared by the start and stop handlers. */
 let current: { crawled: number; stopping: boolean } | null = null;
+/** The database of the crawl the UI is showing, running or done, or null. */
+let store: CrawlStore | null = null;
+/** Why `store` is missing or incomplete, if it is. */
+let storeError = '';
 
 function createWindow() {
     mainWindow = new BrowserWindow({
@@ -52,6 +57,26 @@ function checkSender(event: IpcMainInvokeEvent): BrowserWindow {
 const send = (channel: string, payload: unknown) => mainWindow?.webContents.send(channel, payload);
 const sendProgress = (progress: CrawlProgress) => send(IPC.progress, progress);
 
+/**
+ * Runs a store write. If one fails (disk full, no permission), the crawl goes on without saving: its rows still reach
+ * the UI, and the status bar says why links are missing.
+ */
+function tryStore(write: () => void) {
+    if (storeError) return;
+    try {
+        write();
+    } catch (err) {
+        storeError = `Links can't be saved: ${(err as Error).message}`;
+    }
+}
+
+/** The store to read links from; throws if it would give an incomplete answer. */
+function readableStore(): CrawlStore {
+    if (storeError) throw new Error(storeError);
+    if (!store) throw new Error('There is no crawl to read links from');
+    return store;
+}
+
 ipcMain.handle(IPC.startCrawl, async (event, input: unknown) => {
     checkSender(event);
     const options = parseCrawlOptions(input);
@@ -61,31 +86,47 @@ ipcMain.handle(IPC.startCrawl, async (event, input: unknown) => {
     current = state;
     const status = () => (state.stopping ? 'stopping' : 'running');
 
+    storeError = '';
+    store?.close();
+    store = null;
+    tryStore(() => (store = CrawlStore.create(join(app.getPath('userData'), 'crawls'), options)));
+    /** Adds the store's error, if any, to a progress event. */
+    const withStoreError = (progress: CrawlProgress): CrawlProgress => (storeError ? { message: storeError, ...progress } : progress);
+
     // Batch results so a fast crawl doesn't flood the renderer with one IPC message per page.
-    let buffer: PageResult[] = [];
+    let buffer: { row: PageResult; links: PageLink[] }[] = [];
     const flush = () => {
         if (buffer.length === 0) return;
-        send(IPC.results, buffer);
+        const pages = buffer;
         buffer = [];
-        sendProgress({ status: status(), crawled: state.crawled });
+        // Saved first, so a row the user can click already has its links.
+        tryStore(() => store?.addPages(pages));
+        send(IPC.results, pages.map((p) => p.row));
+        sendProgress(withStoreError({ status: status(), crawled: state.crawled }));
     };
     const timer = setInterval(flush, 250);
 
     sendProgress({ status: 'running', crawled: 0 });
     // Not awaited: the renderer gets results via events and shouldn't block on the whole crawl.
     crawler
-        .run(options, (result) => {
+        .run(options, (row, links) => {
             state.crawled++;
-            buffer.push(result);
+            buffer.push({ row, links });
         })
         .then((analysis) => {
             flush();
             // Before the final status, so the UI has inlinks, link scores and near duplicates when it says "complete".
             send(IPC.analysis, analysis);
-            sendProgress({ status: state.stopping ? 'stopped' : 'finished', crawled: state.crawled });
+            const ended = state.stopping ? 'stopped' : 'finished';
+            tryStore(() => {
+                store?.applyAnalysis(analysis);
+                store?.finish(ended);
+            });
+            sendProgress(withStoreError({ status: ended, crawled: state.crawled }));
         })
         .catch((err: Error) => {
             flush();
+            tryStore(() => store?.finish('failed'));
             sendProgress({ status: 'error', crawled: state.crawled, message: err.message });
         })
         .finally(() => {
@@ -102,16 +143,31 @@ ipcMain.handle(IPC.stopCrawl, (event) => {
     crawler.stop();
 });
 
+ipcMain.handle(IPC.getLinks, (event, ...args: unknown[]) => {
+    checkSender(event);
+    const { url, direction, limit } = parseLinkQuery(args[0], args[1], args[2]);
+    return readableStore().links(url, direction, limit);
+});
+
+/** Asks where to save, then writes the rows as CSV. Returns the path, or null if cancelled. */
+async function saveCsv(win: BrowserWindow, defaultPath: string, rows: object[]) {
+    const { canceled, filePath } = await dialog.showSaveDialog(win, { defaultPath, filters: [{ name: 'CSV', extensions: ['csv'] }] });
+    if (canceled || !filePath) return null;
+    await writeFile(filePath, toCsv(rows), 'utf8');
+    return filePath;
+}
+
 ipcMain.handle(IPC.exportCsv, async (event, rows: unknown) => {
     const win = checkSender(event);
     if (!Array.isArray(rows)) throw new Error('Export expects a list of rows');
-    const { canceled, filePath } = await dialog.showSaveDialog(win, {
-        defaultPath: 'crawl.csv',
-        filters: [{ name: 'CSV', extensions: ['csv'] }],
-    });
-    if (canceled || !filePath) return null;
-    await writeFile(filePath, toCsv(rows as PageResult[]), 'utf8');
-    return filePath;
+    return saveCsv(win, 'crawl.csv', rows as PageResult[]);
+});
+
+ipcMain.handle(IPC.exportBrokenLinks, async (event) => {
+    const win = checkSender(event);
+    const rows = readableStore().brokenLinks();
+    if (rows.length === 0) throw new Error('No links to broken URLs were found');
+    return saveCsv(win, 'broken-links.csv', rows);
 });
 
 app.whenReady().then(() => {
@@ -123,5 +179,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', async () => {
     await crawler.teardown();
+    store?.close();
+    store = null;
     if (process.platform !== 'darwin') app.quit();
 });

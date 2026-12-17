@@ -1,9 +1,13 @@
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CrawlAnalysis, CrawlOptions, CrawlProgress, PageResult } from '@shared/types';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CrawlAnalysis, CrawlOptions, CrawlProgress, LinkList, PageLink, PageResult } from '@shared/types';
 import { makeResult } from '../fixtures';
+
+/** Stands in for Electron's userData, where crawl databases are written. */
+const userData = mkdtempSync(join(tmpdir(), 'yaka-userdata-'));
 
 // --- Electron and SiteCrawler are replaced so the IPC layer can be tested on its own. ---
 
@@ -14,6 +18,7 @@ const electron = vi.hoisted(() => {
         handlers,
         sent,
         windows: [] as any[],
+        appListeners: new Map<string, () => unknown>(),
         showSaveDialog: vi.fn(),
     };
 });
@@ -43,7 +48,7 @@ vi.mock('electron', () => {
         on() {}
     }
     return {
-        app: { getPath: () => tmpdir(), whenReady: () => Promise.resolve(), on: () => {}, quit: () => {} },
+        app: { getPath: () => userData, whenReady: () => Promise.resolve(), on: (name: string, fn: () => unknown) => electron.appListeners.set(name, fn), quit: () => {} },
         BrowserWindow,
         dialog: { showSaveDialog: electron.showSaveDialog },
         ipcMain: { handle: (channel: string, fn: any) => electron.handlers.set(channel, fn) },
@@ -52,7 +57,7 @@ vi.mock('electron', () => {
 
 const crawlerMock = vi.hoisted(() => ({
     isRunning: false,
-    run: vi.fn<(options: CrawlOptions, onPage: (r: PageResult) => void) => Promise<CrawlAnalysis>>(),
+    run: vi.fn<(options: CrawlOptions, onPage: (r: PageResult, links: PageLink[]) => void) => Promise<CrawlAnalysis>>(),
     stop: vi.fn(),
     teardown: vi.fn(),
 }));
@@ -84,6 +89,12 @@ beforeAll(async () => {
     await vi.waitFor(() => expect(electron.handlers.size).toBeGreaterThan(0));
 });
 
+afterAll(async () => {
+    // Closes the last crawl's database, which Windows otherwise won't delete.
+    await electron.appListeners.get('window-all-closed')!();
+    rmSync(userData, { recursive: true, force: true });
+});
+
 beforeEach(() => {
     vi.useFakeTimers();
     electron.sent.length = 0;
@@ -99,11 +110,11 @@ afterEach(() => {
 
 describe('main process IPC', () => {
     it('points Crawlee storage at userData, not the working directory', () => {
-        expect(process.env.CRAWLEE_STORAGE_DIR).toBe(join(tmpdir(), 'crawlee-storage'));
+        expect(process.env.CRAWLEE_STORAGE_DIR).toBe(join(userData, 'crawlee-storage'));
     });
 
     it('crawl:start reports running, streams results in 250 ms batches, then sends the analysis and reports finished', async () => {
-        let onPage!: (r: PageResult) => void;
+        let onPage!: (r: PageResult, links: PageLink[]) => void;
         let finish!: (analysis: CrawlAnalysis) => void;
         crawlerMock.run.mockImplementation((_opts, cb) => {
             onPage = cb;
@@ -114,8 +125,8 @@ describe('main process IPC', () => {
         expect(crawlerMock.run).toHaveBeenCalledWith(options, expect.any(Function));
         expect(progressEvents()).toEqual([{ status: 'running', crawled: 0 }]);
 
-        onPage(makeResult({ url: 'https://example.com/1' }));
-        onPage(makeResult({ url: 'https://example.com/2' }));
+        onPage(makeResult({ url: 'https://example.com/1' }), []);
+        onPage(makeResult({ url: 'https://example.com/2' }), []);
         expect(resultBatches()).toHaveLength(0); // buffered, not sent per page
 
         await vi.advanceTimersByTimeAsync(250);
@@ -125,7 +136,7 @@ describe('main process IPC', () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(resultBatches()).toHaveLength(1); // nothing new, nothing sent
 
-        onPage(makeResult({ url: 'https://example.com/3' }));
+        onPage(makeResult({ url: 'https://example.com/3' }), []);
         const { inlinks, uniqueInlinks, uniqueJsInlinks, percentOfTotal, linkScore, closestNearDuplicate, closestNearDuplicateSimilarity, nearDuplicates } =
             makeResult();
         const analysis: CrawlAnalysis = {
@@ -148,7 +159,7 @@ describe('main process IPC', () => {
     });
 
     it('crawl:start reports an error with the crawled count and message when the crawl fails', async () => {
-        let onPage!: (r: PageResult) => void;
+        let onPage!: (r: PageResult, links: PageLink[]) => void;
         let fail!: (e: Error) => void;
         crawlerMock.run.mockImplementation((_opts, cb) => {
             onPage = cb;
@@ -156,7 +167,7 @@ describe('main process IPC', () => {
         });
 
         await invoke('crawl:start', options);
-        onPage(makeResult());
+        onPage(makeResult(), []);
         fail(new Error('Browser crashed'));
         await vi.runOnlyPendingTimersAsync();
 
@@ -214,6 +225,74 @@ describe('main process IPC', () => {
         const event = { preventDefault: vi.fn() };
         win().webContents.listeners.get('will-navigate')(event, 'https://evil.example/');
         expect(event.preventDefault).toHaveBeenCalled();
+    });
+
+    describe('stored links', () => {
+        const link: PageLink = { target: 'https://example.com/gone', internal: true, anchor: 'Gone', element: 'a', rel: '', fragment: '', jsOnly: false };
+
+        /** Runs a crawl of a page linking to a 404 to its end. */
+        async function crawl() {
+            crawlerMock.run.mockImplementation(async (_opts, cb) => {
+                cb(makeResult({ url: 'https://example.com/' }), [link]);
+                cb(makeResult({ url: 'https://example.com/gone', status: 404 }), []);
+                return {};
+            });
+            await invoke('crawl:start', options);
+            await vi.runOnlyPendingTimersAsync();
+        }
+
+        it('crawl:links answers from the last crawl, and a new crawl starts empty', async () => {
+            await crawl();
+            expect(progressEvents().at(-1)).toEqual({ status: 'finished', crawled: 2 });
+            const list = (await invoke('crawl:links', 'https://example.com/gone', 'in', 10)) as LinkList;
+            expect(list).toMatchObject({ total: 1, rows: [{ source: 'https://example.com/', anchor: 'Gone', targetStatus: 404 }] });
+
+            crawlerMock.run.mockResolvedValue({});
+            await invoke('crawl:start', options);
+            expect(await invoke('crawl:links', 'https://example.com/gone', 'in', 10)).toEqual({ total: 0, rows: [] });
+        });
+
+        it('crawl:links validates its arguments and sender', () => {
+            expect(() => invoke('crawl:links', 1, 'in', 10)).toThrow('url');
+            expect(() => invoke('crawl:links', 'https://example.com/', 'both', 10)).toThrow('direction');
+            expect(() => invoke('crawl:links', 'https://example.com/', 'in', 0)).toThrow('limit');
+            expect(() => electron.handlers.get('crawl:links')!({ sender: {}, senderFrame: {} }, 'x', 'in', 1)).toThrow('unexpected sender');
+        });
+
+        it('export:broken-links writes each broken link with its source page', async () => {
+            await crawl();
+            vi.useRealTimers();
+            const filePath = join(userData, 'broken.csv');
+            electron.showSaveDialog.mockResolvedValue({ canceled: false, filePath });
+            await expect(invoke('export:broken-links')).resolves.toBe(filePath);
+            const [header, row] = (await readFile(filePath, 'utf8')).slice(1).split('\r\n');
+            expect(header).toBe('brokenUrl,status,statusText,error,source,anchor,rel,jsOnly');
+            expect(row).toBe('https://example.com/gone,404,OK,,https://example.com/,Gone,,false');
+        });
+
+        it('export:broken-links says so when nothing links to a broken URL', async () => {
+            crawlerMock.run.mockResolvedValue({});
+            await invoke('crawl:start', options);
+            await expect(invoke('export:broken-links')).rejects.toThrow('No links to broken URLs');
+            expect(electron.showSaveDialog).not.toHaveBeenCalled();
+        });
+
+        it('still crawls when the database cannot be created, and says why links are missing', async () => {
+            await crawl();
+            // A file where the crawls folder should be.
+            await electron.appListeners.get('window-all-closed')!();
+            rmSync(join(userData, 'crawls'), { recursive: true });
+            writeFileSync(join(userData, 'crawls'), '');
+            electron.sent.length = 0;
+            try {
+                await crawl();
+                expect(resultBatches().flat()).toHaveLength(2);
+                expect(progressEvents().at(-1)).toEqual({ status: 'finished', crawled: 2, message: expect.stringContaining("Links can't be saved") });
+                expect(() => invoke('crawl:links', 'https://example.com/', 'out', 10)).toThrow("Links can't be saved");
+            } finally {
+                rmSync(join(userData, 'crawls'));
+            }
+        });
     });
 
     describe('export:csv', () => {

@@ -1,4 +1,4 @@
-import type { CrawlOptions } from '@shared/types';
+import type { CrawlOptions, LinkDirection } from '@shared/types';
 
 // IPC payloads come from the renderer, so main re-checks them instead of trusting the TypeScript types.
 
@@ -9,6 +9,7 @@ const LIMITS = {
 } as const;
 
 const MAX_UA_LENGTH = 1000;
+const MAX_LINKS = 1_000_000;
 
 function int(value: unknown, name: keyof typeof LIMITS): number {
     const [min, max] = LIMITS[name];
@@ -48,4 +49,14 @@ export function parseCrawlOptions(input: unknown): CrawlOptions {
         renderJs: o.renderJs,
         userAgent: o.userAgent,
     };
+}
+
+/** Arguments of a link lookup, or an Error as parseCrawlOptions() throws. */
+export function parseLinkQuery(url: unknown, direction: unknown, limit: unknown): { url: string; direction: LinkDirection; limit: number } {
+    if (typeof url !== 'string') throw new Error('url must be a string');
+    if (direction !== 'in' && direction !== 'out') throw new Error("direction must be 'in' or 'out'");
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > MAX_LINKS) {
+        throw new Error(`limit must be a whole number from 1 to ${MAX_LINKS}`);
+    }
+    return { url, direction, limit };
 }

@@ -2,16 +2,17 @@ import { createHash } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { CheerioCrawler, Configuration, PlaywrightCrawler, RequestQueue, type CheerioRoot, type Request } from 'crawlee';
 import type { Page, Request as BrowserRequest } from 'playwright';
-import type { CrawlAnalysis, CrawlOptions, PageResult, PostCrawlFields } from '@shared/types';
+import type { CrawlAnalysis, CrawlOptions, PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { analyseCrawl, minhashSignature, type CrawledPage } from './analysis';
 import { carbonRating, co2Milligrams } from './carbon';
-import { contentText, cookieNames, detectBotProtection, documentBase, extractSeo, pageLinks, refreshRedirect, resolveUrl } from './extract';
+import { contentText, cookieNames, detectBotProtection, documentBase, extractSeo, linkDetails, pageLinks, refreshRedirect, resolveUrl } from './extract';
 import { loadHtml } from './html';
 
 // Report 4xx/5xx pages as results instead of letting Crawlee treat them as failures and retry.
 const HTTP_ERROR_CODES = Array.from({ length: 200 }, (_, i) => 400 + i);
 
-type OnPage = (result: PageResult) => void;
+/** `links`: the page's links, for the store; empty for a row without analysed content. */
+type OnPage = (result: PageResult, links: PageLink[]) => void;
 
 /** What each crawler mode reads from its own response type. */
 interface PageResponse {
@@ -258,12 +259,12 @@ export class SiteCrawler {
          * failedRequestHandler) while the first attempt may still finish and report.
          */
         const reported = new Set<string>();
-        const report = (row: PageResult, page: Partial<CrawledPage> = {}) => {
+        const report = (row: PageResult, page: Partial<CrawledPage> = {}, details: PageLink[] = []) => {
             // Max pages caps the rows. Crawlee only counts the URLs it fetches, not the robots.txt-blocked ones listed too.
             if (reported.has(row.url) || reported.size >= options.maxPages) return;
             reported.add(row.url);
             pages.push({ url: row.url, isHtml200: false, links: [], jsLinks: new Set(), signature: null, ...page });
-            onPage(row);
+            onPage(row, details);
         };
         /**
          * Depth of the shallowest page linking to each queued URL, for the rows of URLs that are never fetched
@@ -392,6 +393,7 @@ export class SiteCrawler {
             const servedTargets = servedLinks && new Set([...servedLinks.internal, ...servedLinks.external]);
             const jsOnly = (targets: string[]) => new Set(servedTargets ? targets.filter((t) => !servedTargets.has(t)) : []);
             const jsInternal = jsOnly(links.internal);
+            const jsExternal = jsOnly(links.external);
 
             report(
                 {
@@ -401,7 +403,7 @@ export class SiteCrawler {
                     ...response,
                     ...seo,
                     uniqueJsOutlinks: jsInternal.size,
-                    uniqueExternalJsOutlinks: jsOnly(links.external).size,
+                    uniqueExternalJsOutlinks: jsExternal.size,
                     ...NOT_ANALYSED,
                     error: null,
                 },
@@ -412,6 +414,7 @@ export class SiteCrawler {
                     // Only indexable pages are checked for near duplicates.
                     signature: seo.indexable ? minhashSignature(contentText($)) : null,
                 },
+                linkDetails($, pageUrl, new Set([...jsInternal, ...jsExternal])),
             );
             if (analysed) await queueUrls(request, links.internal, addRequests);
             if (redirectUrl) await queueTarget(request, redirectUrl, addRequests);

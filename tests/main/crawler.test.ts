@@ -7,9 +7,10 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { log } from 'crawlee';
-import type { CrawlOptions, PageResult } from '@shared/types';
+import type { CrawlOptions, PageLink, PageResult } from '@shared/types';
 import { co2Milligrams } from '../../src/main/carbon';
 import { SiteCrawler } from '../../src/main/crawler';
+import { CrawlStore } from '../../src/main/store';
 
 /*
  * Test site, served on 127.0.0.1 (depth of each page from "/" in brackets):
@@ -336,11 +337,15 @@ const defaults: Omit<CrawlOptions, 'startUrl'> = { maxPages: 100, maxDepth: 10, 
 
 async function crawl(path: string, options: Partial<CrawlOptions> = {}, crawler = new SiteCrawler()) {
     const rows: PageResult[] = [];
-    const analysis = await crawler.run({ ...defaults, startUrl: origin + path, ...options }, (r) => rows.push(r));
+    const links = new Map<string, PageLink[]>();
+    const analysis = await crawler.run({ ...defaults, startUrl: origin + path, ...options }, (r, l) => {
+        rows.push(r);
+        links.set(r.url, l);
+    });
     const byPath = new Map(rows.map((r) => [new URL(r.url).pathname, r]));
     /** Post-crawl fields for a path. */
     const analysed = (p: string) => analysis[byPath.get(p)!.url];
-    return { rows, byPath, paths: [...byPath.keys()].sort(), analysis, analysed };
+    return { rows, byPath, paths: [...byPath.keys()].sort(), analysis, analysed, links };
 }
 
 describe('SiteCrawler (fast HTML mode)', () => {
@@ -612,6 +617,23 @@ describe('SiteCrawler (fast HTML mode)', () => {
         expect(analysed('/dup/1')).toMatchObject({ inlinks: 3, uniqueInlinks: 2 });
     });
 
+    it('reports links that, once stored, give the same inlink and outlink counts as the rows', async () => {
+        const { rows, analysis, links } = await crawl('/');
+        const dir = mkdtempSync(join(tmpdir(), 'yaka-links-'));
+        const store = CrawlStore.create(dir, { ...defaults, startUrl: origin });
+        try {
+            store.addPages(rows.map((row) => ({ row, links: links.get(row.url)! })));
+            for (const row of rows) {
+                expect(store.links(row.url, 'in', 1).total).toBe(analysis[row.url].inlinks);
+                expect(store.links(row.url, 'out', 1).total).toBe(row.internalLinks + row.externalLinks);
+            }
+            expect(store.brokenLinks().map((b) => new URL(b.brokenUrl).pathname)).toEqual(['/broken', '/missing']);
+        } finally {
+            store.close();
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     it('reports no JS-only links in fast HTML mode', async () => {
         const { byPath } = await crawl('/dup', { maxDepth: 0 });
         expect(byPath.get('/dup')).toMatchObject({ uniqueJsOutlinks: 0, uniqueExternalJsOutlinks: 0 });
@@ -735,7 +757,8 @@ describe('SiteCrawler (Render JavaScript mode)', () => {
     });
 
     it('counts links that only exist after JavaScript as JS outlinks and JS inlinks', async () => {
-        const { byPath, analysed } = await crawl('/spa', { renderJs: true, concurrency: 2 });
+        const { byPath, analysed, links } = await crawl('/spa', { renderJs: true, concurrency: 2 });
+        expect(links.get(`${origin}/spa`)).toMatchObject([{ target: `${origin}/spa/child`, jsOnly: true }]);
         expect(byPath.get('/spa')).toMatchObject({ uniqueJsOutlinks: 1, uniqueExternalJsOutlinks: 0 });
         expect(analysed('/spa/child')).toMatchObject({ inlinks: 1, uniqueInlinks: 1, uniqueJsInlinks: 1 });
 

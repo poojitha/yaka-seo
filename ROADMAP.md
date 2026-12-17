@@ -4,9 +4,7 @@ Planned work for Yaka|SEO, roughly in priority order. For what the app can't do 
 
 The local test site in `../yaka-seo-website/` has a test page for most items below. After a change, crawl it and run `npm run compare -- crawl.csv` there to check the result (see its README).
 
-1. **Store every link** (source, target, anchor text, rel/nofollow/ugc/sponsored, element type, whether it only exists after JavaScript). Today links are only counted. Keeping them unlocks most of the link work below:
-   - an inlinks/outlinks panel for the selected URL (which pages link here, with anchor text);
-   - broken-link sources (which pages link to each 4xx/5xx/failed URL) and a bulk export of them;
+1. **Link checks**, from the links now stored in each crawl's SQLite file (`store.ts`; the inlinks/outlinks panel and the broken-link export are done):
    - anchor text checks: aggregated and per-link views, and non-descriptive anchors ("click here", "read more"), empty anchors;
    - external link checking: request each external URL (HEAD, falling back to GET) and report its status and source pages;
    - orphan pages (in a sitemap but not linked; see item 4).
@@ -41,7 +39,9 @@ The local test site in `../yaka-seo-website/` has a test page for most items bel
    - Title/description pixel widths: hinted (grid-fitted) glyph widths would be more exact; ours are rounded design widths, off by up to ~35 px on i/f-heavy titles.
    - JS mode transferred bytes look ~175 bytes too high (HTTP/2 header bytes, it appears).
    - Title 2 / Meta Description 2 / Canonical 2 columns, and H1 text from an `<img alt>` inside the H1.
-6. **Store crawls in SQLite** in the main process, with the UI fetching results a page at a time. Makes very large crawls possible, lets you save and reopen them, and is the base for crawl comparison and scheduling (item 11).
+6. **Saved crawls and very large crawls.** Every crawl is already saved to SQLite (the last 10 are kept). Still to do:
+   - a saved-crawls screen: list, reopen and delete crawls. It is the base for crawl comparison and scheduling (item 11), and replaces the fixed limit of 10;
+   - the UI fetching results a page at a time, with filters, sorting and dashboard figures worked out in SQL, so the rows no longer have to fit in the renderer's memory. Queries may then need a worker thread, since `node:sqlite` is synchronous.
 7. **Crawl settings:**
    - include/exclude patterns, subdomain scope, crawl delay;
    - a higher default max depth (the test site's 16-click chain stops at 10), and crawl-trap detection (calendars, repeating relative paths, endless parameters);

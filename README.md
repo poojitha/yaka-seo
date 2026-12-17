@@ -33,7 +33,8 @@ Enter a URL and Yaka|SEO crawls the site. It records each page's status code, ti
 - **Records 4xx/5xx pages and failures** as rows instead of silently dropping them. Bot-protection blocks and challenge pages (Akamai, Cloudflare) are flagged as **Blocked** instead of being reported as real pages.
 - **Issue filters:** errors, redirects, non-indexable, missing or long titles (characters and pixel width), missing or long meta descriptions (characters and pixel width), missing or multiple H1s, thin content, near duplicates, and images missing alt text.
 - **Results table:** sortable and searchable, and it only renders visible rows, so it stays fast on large crawls.
-- **Details panel** showing every field for the selected URL.
+- **Details panel** showing every field for the selected URL, plus its **Inlinks** and **Outlinks**: each link's page, anchor text, `rel` and whether only JavaScript adds it, and for outlinks the target's status. Click a crawled URL to open it.
+- **Broken-link export** (*Export broken links*, shown when there are 4xx / 5xx / failed URLs): a CSV with every link to one of them and the page it's on.
 - **Dashboard** (toolbar button, next to Stop / New crawl). Clicking an issue, band or section opens the table filtered to it (except the root `/` section, which is plain text).
   - **Summary tiles:** URLs crawled, indexable, 4xx / 5xx / failed, average response time, page weight and CO2.
   - **Site health** (0–100): the share of URLs with no error-level issue, with the number of URLs that have errors, warnings and notices. Every issue filter has a severity (`filters.ts`).
@@ -199,6 +200,7 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │  Dashboard.tsx ───── health score, charts, checklist (hideable panels)                     │
 │  FilterCards.tsx ─── issue filter cards                                                    │
 │  ResultsTable.tsx ── sortable table that only draws visible rows                           │
+│  DetailsPanel.tsx ── selected URL: fields, inlinks, outlinks                               │
 │  filters.ts ──────── issue rules (4xx, missing title, multiple H1, …)                      │
 │                         │  window.api.startCrawl() / onResults() / onProgress()            │
 └─────────────────────────┼──────────────────────────────────────────────────────────────────┘
@@ -207,7 +209,8 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │  contextBridge exposes a small, typed `window.api`. The UI has no Node or Electron access. │
 └─────────────────────────┼──────────────────────────────────────────────────────────────────┘
                           │  IPC
-                          │  invoke: crawl:start · crawl:stop · export:csv
+                          │  invoke: crawl:start · crawl:stop · crawl:links · export:csv ·
+                          │          export:broken-links
                           │  events: crawl:results · crawl:progress · crawl:analysis
 ┌─────────────────────────┼──── Main process (Node.js) ──────────────────────────────────────┐
 │  index.ts ── creates the window, handles IPC, sends results in 250 ms batches, save dialog │
@@ -222,6 +225,7 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │     ▼                                                                                      │
 │  extract.ts ── parsed page ($) → SEO fields                                                │
 │  analysis.ts ─ post-crawl: inlinks, link score, near duplicates                            │
+│  store.ts ──── each crawl's pages and links in a SQLite file                               │
 │  csv.ts ────── results → CSV                                                               │
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 
@@ -307,12 +311,15 @@ Both crawlers produce a Cheerio `$`, and `extract.ts` is written once for both. 
 **Crawl limits come from Crawlee.**
 `maxCrawlDepth`, `respectRobotsTxtFile` and `maxRequestsPerCrawl` are Crawlee features, so there's no robots.txt parsing of our own. Two small exceptions: Crawlee checks robots.txt before the depth limit and only reports which URL it skipped, so `crawler.ts` records each linked URL's depth (`linkDepths`) to give a blocked row its depth and to leave out blocked URLs past the limit; and `report()` caps the rows at max pages itself, since Crawlee only counts the URLs it fetches.
 
+**Each crawl is saved to its own SQLite file.**
+`store.ts` uses Node's built-in `node:sqlite`, so there's no native module to rebuild or package. Files go in `crawls/` under Electron's `userData` folder, and starting a crawl deletes all but the 10 newest. URLs and anchor texts are stored once and links refer to them by id, since a menu repeats the same links on every page. Pages are stored as JSON plus the few columns queries need, so a new SEO field doesn't change the tables. Calls are synchronous: pages are written in the same 250 ms batches the UI gets, and link lists are read 500 at a time. If the file can't be written (a full disk, for example), the crawl carries on without it and the status bar says why links are missing.
+
 **The UI only renders visible rows.**
 `ResultsTable` gives every row a fixed height (34 px) and only draws the rows in view, plus a small buffer. A `ResizeObserver` tracks the viewport height. There are no extra dependencies.
 
 **Security.**
 - `contextIsolation` and `sandbox` are on. The window denies popups and navigation away from the app.
-- The renderer can only reach the six functions in `window.api` (`startCrawl`, `stopCrawl`, `exportCsv`, `onResults`, `onProgress`, `onAnalysis`), typed by `ScreamingApi`.
+- The renderer can only reach the eight functions in `window.api` (`startCrawl`, `stopCrawl`, `getLinks`, `exportCsv`, `exportBrokenLinks`, `onResults`, `onProgress`, `onAnalysis`), typed by `ScreamingApi`.
 - Main accepts IPC calls only from the app window's top frame, and validates payloads instead of trusting their TypeScript types: start URLs must be http(s), limits must be whole numbers in range, and the User-Agent can't contain control characters.
 - CSV export prefixes crawled text that starts with `=`, `+`, `-`, `@`, tab or CR with `'`, so a malicious page title can't run as a formula in Excel or Google Sheets.
 - `index.html` has a Content-Security-Policy that blocks outside scripts.
@@ -349,8 +356,9 @@ ScreamingAI/
 │   │   ├── pixel-width.ts    # title/description width in search results, from arial-widths.ts
 │   │   ├── arial-widths.ts   # Arial character widths, generated by scripts/generate-arial-widths.mjs
 │   │   ├── html.ts           # loadHtml(): Crawlee's own Cheerio copy, HTML5 parser
+│   │   ├── store.ts          # CrawlStore: a crawl's pages and links in SQLite
 │   │   ├── csv.ts            # CSV serialisation (formula-safe)
-│   │   ├── validate.ts       # checks CrawlOptions received over IPC
+│   │   ├── validate.ts       # checks CrawlOptions and link queries received over IPC
 │   │   └── env.d.ts          # electron-vite Node types
 │   ├── preload/
 │   │   ├── index.ts          # contextBridge → window.api
@@ -359,19 +367,21 @@ ScreamingAI/
 │       ├── index.html
 │       └── src/
 │           ├── main.tsx      # React entry
-│           ├── App.tsx       # screen switching, results toolbar, issue dropdown, details, status bar
+│           ├── App.tsx       # screen switching, results toolbar, issue dropdown, status bar
 │           ├── StartScreen.tsx     # URL + crawl settings
 │           ├── CrawlingScreen.tsx  # spinner, current URL, progress, Continue
 │           ├── Dashboard.tsx       # results dashboard: health, charts, checklist, hideable panels
 │           ├── FilterCards.tsx     # issue filter cards
 │           ├── ResultsTable.tsx
+│           ├── DetailsPanel.tsx    # selected URL: fields, inlinks, outlinks
+│           ├── ipc.ts        # error messages from main, without Electron's prefix
 │           ├── filters.ts    # issue filter definitions
 │           ├── styles.css    # light/dark theme
 │           ├── assets/       # images imported by components (logo.png, 256 px)
 │           └── env.d.ts      # Vite client types
 ├── tests/                    # Vitest, mirrors src/
 │   ├── fixtures.ts           # makeResult() for PageResult rows
-│   ├── main/                 # extract, csv, validate, IPC (index), SiteCrawler against a local server
+│   ├── main/                 # extract, csv, store, validate, IPC (index), SiteCrawler against a local server
 │   └── renderer/             # setup.ts, filters, screens, table, App flow
 └── out/                      # build output (git-ignored)
 ```
@@ -491,9 +501,9 @@ The site's CDN (Akamai, Cloudflare) is refusing automated clients. Try a custom 
 
 ## Known limitations
 
-- Results are held **in memory**, as a React array in the renderer and in IPC batches. They're lost when the app closes and will struggle past roughly 100k URLs.
+- Results are held **in memory**, as a React array in the renderer and in IPC batches. The table will struggle past roughly 100k URLs. Crawls are also saved to disk (the last 10), but the app can't reopen them yet.
 - **Only one crawl at a time.**
-- **Link graph is in memory and summarised.** Inlinks and link scores are worked out when the crawl ends, but the individual links aren't shown or exported, so there's no "which pages link here" view, broken-link sources or orphan pages yet. Near duplicates and link scores cover only the pages this crawl reached.
+- **External links aren't checked**, and there are no orphan pages yet. Near duplicates and link scores cover only the pages this crawl reached.
 - **Windows only, unsigned installer.** There are no macOS/Linux builds or auto-updates yet.
 
 Planned work is tracked in [ROADMAP.md](ROADMAP.md).

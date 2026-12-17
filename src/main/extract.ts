@@ -1,5 +1,5 @@
 import type { CheerioRoot } from 'crawlee';
-import type { PageResult, PostCrawlFields } from '@shared/types';
+import type { PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { DESCRIPTION_FONT_PX, pixelWidth, TITLE_FONT_PX } from './pixel-width';
 
 /** Fields that don't come from the HTML and headers; the crawler fills these in. */
@@ -32,6 +32,7 @@ type SeoFields = Omit<PageResult, ResponseFields>;
 const clean = (s: string | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
 /** Collapses ASCII whitespace only, as browsers do for `document.title`: a non-breaking space is kept. */
 const collapse = (s: string | undefined) => (s ?? '').replace(/[ \t\n\r\f]+/g, ' ').trim();
+const MAX_ANCHOR_LENGTH = 1000;
 const NOINDEX = /\b(noindex|none)\b/;
 
 // Sentences also end at these, so a heading, list item or table cell without a full stop isn't merged with the next.
@@ -150,28 +151,48 @@ export function extractSeo(
 }
 
 /**
- * Splits `<a href>` values into internal (same hostname as the page) and external http(s) targets: absolute, without
- * #fragment, one entry per link. mailto:, tel:, javascript: and unparseable hrefs are dropped. Relative hrefs
- * resolve against `base` (the page's `<base href>`, if it has one).
+ * The document's `<a href>` links to http(s) URLs, absolute and without #fragment, one entry per link. mailto:, tel:,
+ * javascript: and unparseable hrefs are dropped. Internal means the page's own hostname. Relative hrefs resolve
+ * against the page's `<base href>`, if it has one.
  */
-export function linkTargets(hrefs: string[], base: string, pageUrl = base): { internal: string[]; external: string[] } {
+function resolvedLinks($: CheerioRoot, pageUrl: string) {
+    const base = documentBase($, pageUrl);
     const pageHost = new URL(pageUrl).hostname;
+    return $('a[href]')
+        .toArray()
+        .flatMap((el) => {
+            const href = $(el).attr('href')!;
+            const target = resolveUrl(href, base);
+            if (!target || !/^https?:/.test(target)) return [];
+            return [{ el, href, target, internal: new URL(target).hostname === pageHost }];
+        });
+}
+
+/** The page's link targets, split into internal and external. */
+export function pageLinks($: CheerioRoot, pageUrl: string): { internal: string[]; external: string[] } {
     const internal: string[] = [];
     const external: string[] = [];
-    for (const h of hrefs) {
-        const abs = resolveUrl(h, base);
-        if (!abs || !/^https?:/.test(abs)) continue;
-        (new URL(abs).hostname === pageHost ? internal : external).push(abs);
-    }
+    for (const link of resolvedLinks($, pageUrl)) (link.internal ? internal : external).push(link.target);
     return { internal, external };
 }
 
-/** The document's `<a href>` targets, split as linkTargets() does. */
-export function pageLinks($: CheerioRoot, pageUrl: string) {
-    const hrefs = $('a[href]')
-        .map((_, el) => $(el).attr('href')!)
-        .get();
-    return linkTargets(hrefs, documentBase($, pageUrl), pageUrl);
+/** The same links with everything stored about each. `jsTargets`: the targets that only exist after JavaScript runs. */
+export function linkDetails($: CheerioRoot, pageUrl: string, jsTargets: Set<string>): PageLink[] {
+    return resolvedLinks($, pageUrl).map(({ el, href, target, internal }) => {
+        const text = clean(textWithin(el as unknown as DomNode));
+        const anchor = text || clean($(el).find('img[alt]').first().attr('alt'));
+        const hash = href.indexOf('#');
+        return {
+            target,
+            internal,
+            // A link wrapped around a whole page section would otherwise store that section's text.
+            anchor: anchor.slice(0, MAX_ANCHOR_LENGTH),
+            element: 'a',
+            rel: clean($(el).attr('rel')).toLowerCase(),
+            fragment: hash === -1 ? '' : href.slice(hash + 1).trim(),
+            jsOnly: jsTargets.has(target),
+        };
+    });
 }
 
 /** The URL relative links resolve against: the first `<base href>`, else the page itself. */
@@ -234,10 +255,15 @@ function visibleText($: CheerioRoot): string {
     // One read-only walk. Removing elements and inserting separators with Cheerio splices the parent's child array
     // each time, which is quadratic in siblings: a page of 100,000 empty divs took minutes and froze the crawl.
     const body = $('body').get(0) as unknown as DomNode | undefined;
-    if (!body?.children) return '';
+    return body ? textWithin(body) : '';
+}
+
+/** The visible text inside an element, as visibleText() describes it. */
+function textWithin(element: DomNode): string {
+    if (!element.children) return '';
     const parts: string[] = [];
     // An explicit stack, not recursion, so deeply nested markup can't overflow the call stack.
-    const stack: (DomNode | string)[] = body.children.slice().reverse();
+    const stack: (DomNode | string)[] = element.children.slice().reverse();
     while (stack.length > 0) {
         const node = stack.pop()!;
         if (typeof node === 'string' || node.type === 'text') {

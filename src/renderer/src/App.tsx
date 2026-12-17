@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CircleCheck, CircleStop, CircleX, Download, LayoutDashboard, Link2, LoaderCircle, Plus, Search, Square, Table2 } from 'lucide-react';
+import { CircleCheck, CircleStop, CircleX, Download, LayoutDashboard, Link2, Link2Off, LoaderCircle, Plus, Search, Square, Table2 } from 'lucide-react';
 import type { CrawlOptions, CrawlProgress, PageResult } from '@shared/types';
 import { FILTERS, filterContext } from './filters';
+import { ipcMessage } from './ipc';
 import { Dashboard } from './Dashboard';
+import { DetailsPanel } from './DetailsPanel';
 import { FilterCards } from './FilterCards';
 import { ResultsTable } from './ResultsTable';
 import { CrawlingScreen } from './CrawlingScreen';
 import { StartScreen } from './StartScreen';
 import logo from './assets/logo.png';
-
-/** Electron wraps rejections from main as "Error invoking remote method 'x': Error: msg"; keep just msg. */
-const ipcMessage = (err: unknown) => (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']*': (Error: )?/, '');
 
 /** 84000 → "1m 24s". */
 function formatElapsed(ms: number) {
@@ -115,6 +114,15 @@ export function App() {
         }
     };
 
+    const exportBrokenLinks = async () => {
+        setExportError('');
+        try {
+            await window.api.exportBrokenLinks();
+        } catch (err) {
+            setExportError(`Export failed: ${ipcMessage(err)}`);
+        }
+    };
+
     const ctx = useMemo(() => filterContext(results), [results]);
     const counts = useMemo(() => Object.fromEntries(FILTERS.map((f) => [f.id, results.filter((r) => f.test(r, ctx)).length])), [results, ctx]);
 
@@ -213,6 +221,17 @@ export function App() {
                                     </option>
                                 ))}
                             </select>
+                            {counts.errors > 0 && (
+                                <button
+                                    type="button"
+                                    className="flex h-9 items-center gap-2 rounded-[var(--radius)] border border-line bg-surface-2 px-3 hover:text-info"
+                                    title="Save every link to a 4xx, 5xx or failed URL, with the page it's on"
+                                    onClick={exportBrokenLinks}
+                                >
+                                    <Link2Off size={16} aria-hidden />
+                                    Export broken links
+                                </button>
+                            )}
                             <div className="relative ml-auto w-80">
                                 <Search size={16} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted" aria-hidden />
                                 <input
@@ -227,19 +246,15 @@ export function App() {
                     </div>
 
                     {selected && (
-                        <div className="details h-52 shrink-0 overflow-auto rounded-[var(--radius-lg)] border border-line bg-surface">
-                            {/* One field per row (name | value), striped by row. */}
-                            <dl className="m-0">
-                                {Object.entries(selected).map(([k, v]) => (
-                                    <div key={k} className="flex border-b border-line bg-surface last:border-b-0 even:bg-surface-2">
-                                        <dt className="w-[200px] shrink-0 border-r border-line px-3 py-1.5 text-muted">{k}</dt>
-                                        <dd className="m-0 min-w-0 break-all px-3 py-1.5">{String(v ?? '')}</dd>
-                                    </div>
-                                ))}
-                            </dl>
-                        </div>
+                        <DetailsPanel
+                            row={selected}
+                            running={running}
+                            onSelectUrl={(url) => {
+                                const row = ctx.byUrl.get(url);
+                                if (row) setSelected(row);
+                            }}
+                        />
                     )}
-
                 </>
             )}
 

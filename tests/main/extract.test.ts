@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectBotProtection, extractSeo, googleXRobotsTag, pageLinks, refreshRedirect } from '../../src/main/extract';
+import { detectBotProtection, extractSeo, googleXRobotsTag, linkDetails, pageLinks, refreshRedirect } from '../../src/main/extract';
 import { loadHtml } from './test-utils';
 
 const PAGE = 'https://example.com/blog/post';
@@ -386,5 +386,31 @@ describe('detectBotProtection', () => {
 
     it.each(cases)('$name', ({ status, headers = {}, html = '', vendor }) => {
         expect(detectBotProtection(status, headers, loadHtml(`<html><head>${html}</head><body></body></html>`))).toBe(vendor);
+    });
+});
+
+describe('linkDetails', () => {
+    const details = (body: string, jsTargets: string[] = []) => linkDetails(loadHtml(`<body>${body}</body>`), 'https://example.com/dir/page', new Set(jsTargets));
+
+    it('records target, scope, anchor text, rel, fragment and whether JavaScript added it', () => {
+        expect(details('<a href="../a#part" rel="NoFollow  UGC"> Read\n <b>more</b></a><a href="https://other.example/">Other</a>', ['https://other.example/'])).toEqual([
+            { target: 'https://example.com/a', internal: true, anchor: 'Read more', element: 'a', rel: 'nofollow ugc', fragment: 'part', jsOnly: false },
+            { target: 'https://other.example/', internal: false, anchor: 'Other', element: 'a', rel: '', fragment: '', jsOnly: true },
+        ]);
+    });
+
+    it('uses the image alt text when a link has no visible text, else leaves it empty', () => {
+        expect(details('<a href="/"><img src="l.png" alt="Logo"></a><a href="/"><img src="l.png"></a><a href="/"><span hidden>x</span></a>').map((l) => l.anchor)).toEqual(['Logo', '', '']);
+    });
+
+    it('covers the same links as pageLinks, and limits the length of the anchor', () => {
+        const $ = loadHtml(`<body><a href="mailto:a@b.c">m</a><a href="/x">${'long '.repeat(1000)}</a><a>none</a></body>`);
+        const links = linkDetails($, 'https://example.com/', new Set());
+        expect(links.map((l) => l.target)).toEqual(pageLinks($, 'https://example.com/').internal);
+        expect(links[0].anchor).toHaveLength(1000);
+    });
+
+    it('survives a link around deeply nested markup', () => {
+        expect(details(`<a href="/x">${'<div>'.repeat(20_000)}deep`)[0].anchor).toBe('deep');
     });
 });

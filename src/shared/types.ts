@@ -151,6 +151,61 @@ export type PostCrawlFields = Pick<
 /** Post-crawl fields for every crawled page, keyed by `PageResult.url`. */
 export type CrawlAnalysis = Record<string, PostCrawlFields>;
 
+/** One `<a href>` on a page, as the crawler found it. */
+export interface PageLink {
+    /** Absolute URL without #fragment. */
+    target: string;
+    /** Same hostname as the page. */
+    internal: boolean;
+    /** Visible link text, or the alt text of its image if it has none. '' if neither. */
+    anchor: string;
+    element: 'a';
+    /** The `rel` attribute, lower-cased, e.g. 'nofollow sponsored'. */
+    rel: string;
+    /** The part of the href after '#', or ''. */
+    fragment: string;
+    /** The target only appears on the page after JavaScript runs. Always false in fast HTML mode. */
+    jsOnly: boolean;
+}
+
+/** 'in': links to a page from other pages; 'out': links on the page. */
+export type LinkDirection = 'in' | 'out';
+
+/** A stored link, with what the crawl found at its target. */
+export interface LinkRow {
+    source: string;
+    target: string;
+    anchor: string;
+    element: string;
+    rel: string;
+    fragment: string;
+    jsOnly: boolean;
+    /** false for an external URL, or one past the crawl's limits: nothing is known about it. */
+    targetCrawled: boolean;
+    targetStatus: number | null;
+    targetStatusText: string;
+    targetError: string | null;
+}
+
+export interface LinkList {
+    /** All matching links; `rows` holds the first of them. */
+    total: number;
+    rows: LinkRow[];
+}
+
+/** A row of the broken-link export: a link whose target answered 4xx/5xx or failed. Its keys are the CSV's header. */
+export interface BrokenLink {
+    brokenUrl: string;
+    status: number | null;
+    statusText: string;
+    error: string | null;
+    /** The page the link is on. */
+    source: string;
+    anchor: string;
+    rel: string;
+    jsOnly: boolean;
+}
+
 /** 'stopping' and 'stopped' are sent by main after a Stop request; 'finished' means the crawl ran to completion. */
 export type CrawlStatus = 'idle' | 'running' | 'stopping' | 'stopped' | 'finished' | 'error';
 
@@ -164,7 +219,9 @@ export interface CrawlProgress {
 export const IPC = {
     startCrawl: 'crawl:start',
     stopCrawl: 'crawl:stop',
+    getLinks: 'crawl:links',
     exportCsv: 'export:csv',
+    exportBrokenLinks: 'export:broken-links',
     results: 'crawl:results',
     progress: 'crawl:progress',
     analysis: 'crawl:analysis',
@@ -174,7 +231,11 @@ export const IPC = {
 export interface ScreamingApi {
     startCrawl(options: CrawlOptions): Promise<void>;
     stopCrawl(): Promise<void>;
+    /** The first `limit` links to or from a page of the current crawl; works while it's running too. */
+    getLinks(url: string, direction: LinkDirection, limit: number): Promise<LinkList>;
     exportCsv(rows: PageResult[]): Promise<string | null>;
+    /** Saves every broken link with the page it's on; resolves with the file's path, or null if cancelled. */
+    exportBrokenLinks(): Promise<string | null>;
     onResults(cb: (rows: PageResult[]) => void): () => void;
     onProgress(cb: (progress: CrawlProgress) => void): () => void;
     /** Sent once when a crawl ends (finished or stopped), after the last results and before the final progress. */

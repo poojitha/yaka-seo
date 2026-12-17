@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import type { CrawlAnalysis, CrawlProgress, PageResult, ScreamingApi } from '@shared/types';
+import type { CrawlAnalysis, CrawlProgress, LinkRow, PageResult, ScreamingApi } from '@shared/types';
 import { makeResult } from '../fixtures';
 import { App } from '../../src/renderer/src/App';
 
@@ -14,6 +14,8 @@ beforeEach(() => {
         startCrawl: vi.fn().mockResolvedValue(undefined),
         stopCrawl: vi.fn().mockResolvedValue(undefined),
         exportCsv: vi.fn().mockResolvedValue('C:/out.csv'),
+        exportBrokenLinks: vi.fn().mockResolvedValue('C:/broken.csv'),
+        getLinks: vi.fn().mockResolvedValue({ total: 0, rows: [] }),
         onResults: vi.fn((cb) => {
             emitResults = cb;
             return () => {};
@@ -157,6 +159,82 @@ describe('App', () => {
         act(() => emitAnalysis({ [url]: fields }));
         expect(detail('linkScore')).toBe('100');
         expect(detail('inlinks')).toBe('7');
+    });
+
+    describe('links in the details panel', () => {
+        const link = (extra: Partial<LinkRow>): LinkRow => ({
+            source: 'https://example.com/',
+            target: 'https://example.com/missing',
+            anchor: 'Read more',
+            element: 'a',
+            rel: '',
+            fragment: '',
+            jsOnly: false,
+            targetCrawled: true,
+            targetStatus: 404,
+            targetStatusText: 'Not Found',
+            targetError: null,
+            ...extra,
+        });
+        const tab = (name: RegExp) => act(async () => fireEvent.click(screen.getByRole('tab', { name })));
+
+        async function openHome() {
+            render(<App />);
+            await startCrawl();
+            act(() => {
+                emitResults(pages);
+                emitProgress({ status: 'finished', crawled: 3 });
+            });
+            click('View results');
+            fireEvent.click(screen.getByText('Home', { selector: '.cell' }));
+        }
+
+        it('lists outlinks with their target status, and a crawled target opens on click', async () => {
+            api.getLinks.mockResolvedValue({
+                total: 2,
+                rows: [link({ rel: 'nofollow' }), link({ target: 'https://other.example/', anchor: '', targetCrawled: false, targetStatus: null, targetStatusText: '' })],
+            });
+            await openHome();
+            await tab(/^Outlinks \(4\)/);
+            expect(api.getLinks).toHaveBeenCalledWith('https://example.com/', 'out', 500);
+            expect(screen.getByText('404 Not Found')).toBeTruthy();
+            expect(screen.getByText('nofollow')).toBeTruthy();
+            expect(screen.getByText('Not crawled')).toBeTruthy();
+            expect(screen.queryByRole('button', { name: 'https://other.example/' })).toBeNull();
+
+            // The tab stays open on the newly selected page.
+            await act(async () => click('https://example.com/missing'));
+            expect(api.getLinks).toHaveBeenLastCalledWith('https://example.com/missing', 'out', 500);
+        });
+
+        it('lists inlinks and loads more on request', async () => {
+            api.getLinks.mockResolvedValue({ total: 501, rows: Array.from({ length: 500 }, () => link({})) });
+            await openHome();
+            await tab(/^Inlinks \(5\)/);
+            expect(screen.getByText(/Showing 500 of 501/)).toBeTruthy();
+            await act(async () => click('Show more'));
+            expect(api.getLinks).toHaveBeenLastCalledWith('https://example.com/', 'in', 1000);
+        });
+
+        it('shows why links could not be read', async () => {
+            api.getLinks.mockRejectedValue(new Error("Error invoking remote method 'crawl:links': Error: Links can't be saved: disk full"));
+            await openHome();
+            await tab(/^Inlinks/);
+            expect(screen.getByText("Links can't be saved: disk full")).toBeTruthy();
+        });
+    });
+
+    it('offers the broken-link export only when something is broken', async () => {
+        render(<App />);
+        await startCrawl();
+        act(() => emitResults([pages[0]]));
+        click('Show live results');
+        expect(screen.queryByRole('button', { name: 'Export broken links' })).toBeNull();
+
+        act(() => emitResults([pages[1]]));
+        api.exportBrokenLinks.mockRejectedValue(new Error("Error invoking remote method 'export:broken-links': Error: No links to broken URLs were found"));
+        await act(async () => click('Export broken links'));
+        expect(screen.getByText('Export failed: No links to broken URLs were found')).toBeTruthy();
     });
 
     it('Export CSV sends the visible rows to main', async () => {
