@@ -35,7 +35,7 @@ Enter a URL and Yaka|SEO crawls the site. It records each page's status code, ti
 - **Issue filters:** errors, broken external links, redirects, non-indexable, missing or long titles (characters and pixel width), missing or long meta descriptions (characters and pixel width), missing or multiple H1s, thin content, near duplicates, and images missing alt text.
 - **Results table:** sortable and searchable, and it only renders visible rows, so it stays fast on large crawls.
 - **Details panel** showing every field for the selected URL, plus its **Inlinks** and **Outlinks**: each link's page, anchor text, `rel` and whether only JavaScript adds it, and for outlinks the target's status. Click a crawled URL to open it.
-- **Links view** (toolbar button):
+- **Links view** (button next to *Export broken links* above the results table):
   - **Anchor text**: every anchor text in the crawl with how many links, pages and targets use it, filterable to empty and non-descriptive anchors ("click here", "read more"; English) and searchable. Click one to list its links.
   - **External links**: every external URL with its check result (OK, redirect with its target, broken, blocked, not checked), response time and how often it's linked. Click one to list the pages linking to it.
   - Click a page in either list to open it in the results table.

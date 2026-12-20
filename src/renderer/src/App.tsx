@@ -31,11 +31,13 @@ const STATUS_LOOK = {
 } as const;
 
 type View = 'table' | 'dashboard' | 'links';
-/** The results screen's views; the toolbar has a button for each one not showing. */
+/**
+ * The toolbar has a button for each of these views not showing. The Links view opens from
+ * the results table's filter bar instead, next to Export broken links.
+ */
 const VIEWS: { id: View; label: string; icon: LucideIcon }[] = [
     { id: 'table', label: 'Results', icon: Table2 },
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'links', label: 'Links', icon: Network },
 ];
 
 export function App() {
@@ -256,6 +258,15 @@ export function App() {
                                     Export broken links
                                 </button>
                             )}
+                            <button
+                                type="button"
+                                className="flex h-9 items-center gap-2 rounded-[var(--radius)] border border-line bg-surface-2 px-3 hover:text-info"
+                                title="Anchor texts and external links across the whole crawl"
+                                onClick={() => setView('links')}
+                            >
+                                <Network size={16} aria-hidden />
+                                Links
+                            </button>
                             <div className="relative ml-auto w-80">
                                 <Search size={16} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted" aria-hidden />
                                 <input
