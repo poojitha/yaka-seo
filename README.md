@@ -30,11 +30,16 @@ Enter a URL and Yaka|SEO crawls the site. It records each page's status code, ti
 - **Crawl limits:** max pages (blocked URLs count towards it), max depth and concurrency (threads).
 - **Stays on the start URL's hostname.**
 - **User-Agent setting:** a generated real-browser (Chrome) fingerprint (default), or a custom string.
+- **External link checking** (*Check external links*, on by default): after the crawl, each distinct external link target is requested once (HEAD, then GET if the HEAD fails or answers 4xx/5xx), at most 2 at a time per host, without following redirects. A URL its host's robots.txt disallows isn't requested and shows as "Blocked by robots.txt". Stop cancels the checks.
 - **Records 4xx/5xx pages and failures** as rows instead of silently dropping them. Bot-protection blocks and challenge pages (Akamai, Cloudflare) are flagged as **Blocked** instead of being reported as real pages.
-- **Issue filters:** errors, redirects, non-indexable, missing or long titles (characters and pixel width), missing or long meta descriptions (characters and pixel width), missing or multiple H1s, thin content, near duplicates, and images missing alt text.
+- **Issue filters:** errors, broken external links, redirects, non-indexable, missing or long titles (characters and pixel width), missing or long meta descriptions (characters and pixel width), missing or multiple H1s, thin content, near duplicates, and images missing alt text.
 - **Results table:** sortable and searchable, and it only renders visible rows, so it stays fast on large crawls.
 - **Details panel** showing every field for the selected URL, plus its **Inlinks** and **Outlinks**: each link's page, anchor text, `rel` and whether only JavaScript adds it, and for outlinks the target's status. Click a crawled URL to open it.
-- **Broken-link export** (*Export broken links*, shown when there are 4xx / 5xx / failed URLs): a CSV with every link to one of them and the page it's on.
+- **Links view** (toolbar button):
+  - **Anchor text**: every anchor text in the crawl with how many links, pages and targets use it, filterable to empty and non-descriptive anchors ("click here", "read more"; English) and searchable. Click one to list its links.
+  - **External links**: every external URL with its check result (OK, redirect with its target, broken, blocked, not checked), response time and how often it's linked. Click one to list the pages linking to it.
+  - Click a page in either list to open it in the results table.
+- **Broken-link export** (*Export broken links*, shown when there are 4xx / 5xx / failed URLs or broken external links): a CSV with every link to one of them, internal or external, and the page it's on.
 - **Dashboard** (toolbar button, next to Stop / New crawl). Clicking an issue, band or section opens the table filtered to it (except the root `/` section, which is plain text).
   - **Summary tiles:** URLs crawled, indexable, 4xx / 5xx / failed, average response time, page weight and CO2.
   - **Site health** (0–100): the share of URLs with no error-level issue, with the number of URLs that have errors, warnings and notices. Every issue filter has a severity (`filters.ts`).
@@ -201,6 +206,7 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │  FilterCards.tsx ─── issue filter cards                                                    │
 │  ResultsTable.tsx ── sortable table that only draws visible rows                           │
 │  DetailsPanel.tsx ── selected URL: fields, inlinks, outlinks                               │
+│  LinksView.tsx ───── anchor texts and external links across the crawl                      │
 │  filters.ts ──────── issue rules (4xx, missing title, multiple H1, …)                      │
 │                         │  window.api.startCrawl() / onResults() / onProgress()            │
 └─────────────────────────┼──────────────────────────────────────────────────────────────────┘
@@ -209,7 +215,8 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │  contextBridge exposes a small, typed `window.api`. The UI has no Node or Electron access. │
 └─────────────────────────┼──────────────────────────────────────────────────────────────────┘
                           │  IPC
-                          │  invoke: crawl:start · crawl:stop · crawl:links · export:csv ·
+                          │  invoke: crawl:start · crawl:stop · crawl:links · crawl:anchors ·
+                          │          crawl:anchor-links · crawl:external-links · export:csv ·
                           │          export:broken-links
                           │  events: crawl:results · crawl:progress · crawl:analysis
 ┌─────────────────────────┼──── Main process (Node.js) ──────────────────────────────────────┐
@@ -224,6 +231,7 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
 │     │                                                                                      │
 │     ▼                                                                                      │
 │  extract.ts ── parsed page ($) → SEO fields                                                │
+│  external.ts ─ after the crawl: one request per external link target                       │
 │  analysis.ts ─ post-crawl: inlinks, link score, near duplicates                            │
 │  store.ts ──── each crawl's pages and links in a SQLite file                               │
 │  csv.ts ────── results → CSV                                                               │
@@ -249,8 +257,9 @@ Electron apps run as separate processes. Yaka|SEO keeps all crawling in the **ma
    - Every request is queued with the URL itself (without `#fragment`) as its `uniqueKey`. Crawlee's default key drops a trailing slash and `utm_` parameters and sorts the query, which would merge `/x/` with `/x` although they're different URLs. Crawlee's `enqueueLinks()` isn't used: besides its keys, it drops a request whose redirect leaves the hostname, losing that redirect's row.
 5. **Failures:** timeouts, DNS errors and similar go to `failedRequestHandler` and appear as rows with `error` set. A linked file that isn't HTML (an image, a PDF, a 204 with no body) is not a failure: it's reported like a page with an empty document, so it gets its status, headers, size and any header directives (X-Robots-Tag, `Link` canonical). Fast mode is the exception for XML: a `Content-Type` containing `xml` (including XHTML) keeps Crawlee's parsed document, while JS mode gives XML an empty document and treats XHTML as HTML. A typical sitemap or feed has no HTML-named elements, so its fields are blank either way. In JS mode, anything the browser can't show as a page (a download, a 204/205/304/407, a redirect loop, a page that crashes the renderer) fails navigation; those URLs are fetched once over plain HTTP instead (without following redirects), with no retry in the browser. Other `net::ERR_*` navigation failures are tried over HTTP too before becoming error rows: the URL may itself answer fine, for example with a redirect to a host that can't be reached. XHTML that isn't well-formed XML gets Chromium's parse-error page, so it's read from the served HTML instead. Audio and video responses are fetched the same way, since Chromium's media player never finishes loading them. So are `http://` URLs of a host that sent HSTS earlier in the crawl: Chromium would otherwise upgrade them to https itself and report a 307 the server never sent.
 6. **UI update (renderer):** each batch is appended to the React state. The filter counts, filtered view and search are recalculated with `useMemo`.
-7. **Post-crawl analysis:** while crawling, `crawler.ts` keeps each page's internal link targets, its JS-only links and a MinHash fingerprint of its text in main (they're never sent to the UI). When the crawl ends, finished or stopped, `analyseCrawl()` in `analysis.ts` works out inlinks, % of Total, link score (PageRank) and near duplicates for every page. `SiteCrawler.run()` resolves with the result, and main sends it as one `crawl:analysis` event after the last results and before the final status. The renderer merges it into the rows; until then those columns are empty.
-8. **Stop and quit:**
+7. **External link checks:** with *Check external links* on, and unless the crawl was stopped, `checkExternalLinks()` in `external.ts` then requests every distinct external link target. Each result goes to main through `run()`'s `onExternal` callback, which saves it to the store in the same 250 ms batches and reports `{ checked, total }` in `CrawlProgress.external`. The results stay in the store: the renderer reads them through the Links view.
+8. **Post-crawl analysis:** while crawling, `crawler.ts` keeps each page's internal and external link targets, its JS-only links and a MinHash fingerprint of its text in main (they're never sent to the UI). When the crawl ends, finished or stopped, `analyseCrawl()` in `analysis.ts` works out inlinks, % of Total, link score (PageRank), near duplicates and broken external outlinks for every page. `SiteCrawler.run()` resolves with the result, and main sends it as one `crawl:analysis` event after the last results and before the final status. The renderer merges it into the rows; until then those columns are empty.
+9. **Stop and quit:**
    - **Stop** calls `crawler.stop()`, a graceful stop: in-flight requests finish and nothing new starts. Main sends a `stopping` status right away and `stopped` (not `finished`) when the crawl ends. A Stop that arrives while the crawl is still setting up is remembered and applied once setup completes.
    - Closing the last window calls `crawler.teardown()`, which shuts down immediately.
    - The queue is deleted in a `finally` block.
@@ -312,14 +321,14 @@ Both crawlers produce a Cheerio `$`, and `extract.ts` is written once for both. 
 `maxCrawlDepth`, `respectRobotsTxtFile` and `maxRequestsPerCrawl` are Crawlee features, so there's no robots.txt parsing of our own. Two small exceptions: Crawlee checks robots.txt before the depth limit and only reports which URL it skipped, so `crawler.ts` records each linked URL's depth (`linkDepths`) to give a blocked row its depth and to leave out blocked URLs past the limit; and `report()` caps the rows at max pages itself, since Crawlee only counts the URLs it fetches.
 
 **Each crawl is saved to its own SQLite file.**
-`store.ts` uses Node's built-in `node:sqlite`, so there's no native module to rebuild or package. Files go in `crawls/` under Electron's `userData` folder, and starting a crawl deletes all but the 10 newest. URLs and anchor texts are stored once and links refer to them by id, since a menu repeats the same links on every page. Pages are stored as JSON plus the few columns queries need, so a new SEO field doesn't change the tables. Calls are synchronous: pages are written in the same 250 ms batches the UI gets, and link lists are read 500 at a time. If the file can't be written (a full disk, for example), the crawl carries on without it and the status bar says why links are missing.
+`store.ts` uses Node's built-in `node:sqlite`, so there's no native module to rebuild or package. Files go in `crawls/` under Electron's `userData` folder, and starting a crawl deletes all but the 10 newest. URLs and anchor texts are stored once and links refer to them by id, since a menu repeats the same links on every page. Each anchor text's kind (empty, generic) is stored with it, and external link check results get a table of their own, so the Links view's lists and counts are SQL queries. Pages are stored as JSON plus the few columns queries need, so a new SEO field doesn't change the tables. Calls are synchronous: pages are written in the same 250 ms batches the UI gets, and link lists are read 500 at a time. If the file can't be written (a full disk, for example), the crawl carries on without it and the status bar says why links are missing.
 
 **The UI only renders visible rows.**
 `ResultsTable` gives every row a fixed height (34 px) and only draws the rows in view, plus a small buffer. A `ResizeObserver` tracks the viewport height. There are no extra dependencies.
 
 **Security.**
 - `contextIsolation` and `sandbox` are on. The window denies popups and navigation away from the app.
-- The renderer can only reach the eight functions in `window.api` (`startCrawl`, `stopCrawl`, `getLinks`, `exportCsv`, `exportBrokenLinks`, `onResults`, `onProgress`, `onAnalysis`), typed by `ScreamingApi`.
+- The renderer can only reach the eleven functions in `window.api` (`startCrawl`, `stopCrawl`, `getLinks`, `getAnchorLinks`, `getAnchors`, `getExternalLinks`, `exportCsv`, `exportBrokenLinks`, `onResults`, `onProgress`, `onAnalysis`), typed by `ScreamingApi`.
 - Main accepts IPC calls only from the app window's top frame, and validates payloads instead of trusting their TypeScript types: start URLs must be http(s), limits must be whole numbers in range, and the User-Agent can't contain control characters.
 - CSV export prefixes crawled text that starts with `=`, `+`, `-`, `@`, tab or CR with `'`, so a malicious page title can't run as a formula in Excel or Google Sheets.
 - `index.html` has a Content-Security-Policy that blocks outside scripts.
@@ -351,14 +360,15 @@ ScreamingAI/
 │   │   ├── index.ts          # window, IPC handlers, batching, CSV save dialog
 │   │   ├── crawler.ts        # SiteCrawler: Cheerio/Playwright crawlers, queue, limits
 │   │   ├── extract.ts        # SEO field extraction + indexability rules
-│   │   ├── analysis.ts       # post-crawl: inlinks, link score (PageRank), near duplicates (MinHash)
+│   │   ├── analysis.ts       # post-crawl: inlinks, link score (PageRank), near duplicates (MinHash), broken external outlinks
+│   │   ├── external.ts       # external link checks after the crawl (HEAD/GET, robots.txt per host)
 │   │   ├── carbon.ts         # CO2 per page view and carbon rating (Sustainable Web Design Model v4)
 │   │   ├── pixel-width.ts    # title/description width in search results, from arial-widths.ts
 │   │   ├── arial-widths.ts   # Arial character widths, generated by scripts/generate-arial-widths.mjs
 │   │   ├── html.ts           # loadHtml(): Crawlee's own Cheerio copy, HTML5 parser
 │   │   ├── store.ts          # CrawlStore: a crawl's pages and links in SQLite
 │   │   ├── csv.ts            # CSV serialisation (formula-safe)
-│   │   ├── validate.ts       # checks CrawlOptions and link queries received over IPC
+│   │   ├── validate.ts       # checks CrawlOptions, link and list queries received over IPC
 │   │   └── env.d.ts          # electron-vite Node types
 │   ├── preload/
 │   │   ├── index.ts          # contextBridge → window.api
@@ -373,7 +383,8 @@ ScreamingAI/
 │           ├── Dashboard.tsx       # results dashboard: health, charts, checklist, hideable panels
 │           ├── FilterCards.tsx     # issue filter cards
 │           ├── ResultsTable.tsx
-│           ├── DetailsPanel.tsx    # selected URL: fields, inlinks, outlinks
+│           ├── DetailsPanel.tsx    # selected URL: fields, inlinks, outlinks (LinkTable)
+│           ├── LinksView.tsx       # anchor texts and external links across the crawl
 │           ├── ipc.ts        # error messages from main, without Electron's prefix
 │           ├── filters.ts    # issue filter definitions
 │           ├── styles.css    # light/dark theme
@@ -440,6 +451,8 @@ ScreamingAI/
 | `internalLinks`, `uniqueInternalLinks` | Links to the same hostname: all, and distinct URLs |
 | `externalLinks`, `uniqueExternalLinks` | Links to other hostnames: all, and distinct URLs |
 | `uniqueJsOutlinks`, `uniqueExternalJsOutlinks` | Distinct internal/external link targets in the rendered page that aren't in the HTML as served (JS mode). Always 0 in fast HTML mode. |
+| `emptyAnchorLinks` | Links with no anchor text: no visible text and no image `alt` |
+| `genericAnchorLinks` | Links whose anchor text says nothing about the target: "click here", "read more", "here", "»"… (`anchorKind()` in `extract.ts`; English, case and punctuation ignored) |
 | `imagesMissingAlt` | `<img>` elements with no or empty `alt` |
 | `error` | First line of the error message for failed requests |
 
@@ -452,6 +465,7 @@ ScreamingAI/
 | `percentOfTotal` | `uniqueInlinks` as a percentage of the crawl's 200 HTML pages |
 | `linkScore` | 0–100. PageRank (damping 0.85) over the internal link graph of crawled pages, scaled `100 × log10(1 + 9 × rank / best rank)`, so the best-linked page is 100. Comparable with the link scores of other SEO crawlers, but not identical, since their scaling isn't public. |
 | `nearDuplicates`, `closestNearDuplicate`, `closestNearDuplicateSimilarity` | Pages whose body text is at least 90% similar (Jaccard similarity of 3-word shingles; MinHash with 128 hashes and LSH finds candidate pairs, so pages aren't all compared pairwise, and each candidate is measured from a 256-hash bottom-k sample, exact for short pages), the most similar one, and its similarity in percent. Only indexable pages with at least 3 words are checked; others have `nearDuplicates` null. |
+| `brokenExternalOutlinks` | Distinct external URLs linked from the page that answered 4xx/5xx or failed when checked. null if external links weren't checked. |
 
 ---
 
@@ -503,7 +517,7 @@ The site's CDN (Akamai, Cloudflare) is refusing automated clients. Try a custom 
 
 - Results are held **in memory**, as a React array in the renderer and in IPC batches. The table will struggle past roughly 100k URLs. Crawls are also saved to disk (the last 10), but the app can't reopen them yet.
 - **Only one crawl at a time.**
-- **External links aren't checked**, and there are no orphan pages yet. Near duplicates and link scores cover only the pages this crawl reached.
+- **No orphan pages yet** (they need sitemaps). Near duplicates and link scores cover only the pages this crawl reached. External redirects aren't followed, so a link to a URL that redirects to a 404 shows as a redirect, not as broken.
 - **Windows only, unsigned installer.** There are no macOS/Linux builds or auto-updates yet.
 
 Planned work is tracked in [ROADMAP.md](ROADMAP.md).

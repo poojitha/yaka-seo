@@ -16,7 +16,7 @@ import { ALL_CASES, IGNORED_FILTERS, expectationFor, startTestSite, type Mode, t
  */
 
 const ISSUES = FILTERS.filter((f) => f.id !== 'all' && !f.id.startsWith('severity-') && !IGNORED_FILTERS.includes(f.id));
-const defaults: Omit<CrawlOptions, 'startUrl' | 'renderJs'> = { maxPages: 500, maxDepth: 20, concurrency: 5, userAgent: '' };
+const defaults: Omit<CrawlOptions, 'startUrl' | 'renderJs'> = { maxPages: 500, maxDepth: 20, concurrency: 5, userAgent: '', checkExternalLinks: true };
 
 let site: TestSite;
 

@@ -7,6 +7,8 @@ export interface CrawlOptions {
     renderJs: boolean;
     /** User-Agent header to send. '' means a generated real-browser (Chrome) fingerprint. */
     userAgent: string;
+    /** After the crawl, request every external link target once to find broken ones (see ExternalCheck). */
+    checkExternalLinks: boolean;
 }
 
 export interface PageResult {
@@ -112,6 +114,10 @@ export interface PageResult {
     /** Distinct internal/external link targets that only exist after JavaScript runs. Always 0 in fast HTML mode. */
     uniqueJsOutlinks: number;
     uniqueExternalJsOutlinks: number;
+    /** Links with no anchor text: no visible text and no image alt text. */
+    emptyAnchorLinks: number;
+    /** Links whose anchor text says nothing about the target ('click here', 'read more'); see anchorKind(). */
+    genericAnchorLinks: number;
     imagesMissingAlt: number;
 
     // Post-crawl fields: null until the crawl ends and main sends the analysis (see CrawlAnalysis).
@@ -131,6 +137,11 @@ export interface PageResult {
     closestNearDuplicateSimilarity: number | null;
     /** Pages at least 90% similar to this one. null if the page isn't checked (non-indexable, or under 5 words). */
     nearDuplicates: number | null;
+    /**
+     * Distinct external URLs linked from this page that answered 4xx/5xx or failed when checked. null if external
+     * links weren't checked.
+     */
+    brokenExternalOutlinks: number | null;
 
     error: string | null;
 }
@@ -146,6 +157,7 @@ export type PostCrawlFields = Pick<
     | 'closestNearDuplicate'
     | 'closestNearDuplicateSimilarity'
     | 'nearDuplicates'
+    | 'brokenExternalOutlinks'
 >;
 
 /** Post-crawl fields for every crawled page, keyed by `PageResult.url`. */
@@ -182,6 +194,8 @@ export interface LinkRow {
     jsOnly: boolean;
     /** false for an external URL, or one past the crawl's limits: nothing is known about it. */
     targetCrawled: boolean;
+    /** An external target whose check after the crawl has finished: the status fields are what it answered. */
+    targetChecked: boolean;
     targetStatus: number | null;
     targetStatusText: string;
     targetError: string | null;
@@ -193,9 +207,66 @@ export interface LinkList {
     rows: LinkRow[];
 }
 
+/** '' for a descriptive anchor text, 'empty' for none, 'generic' for one like 'click here'. */
+export type AnchorKind = '' | 'empty' | 'generic';
+
+/** What an external link target answered when it was checked after the crawl. */
+export interface ExternalCheck {
+    url: string;
+    /** null if the request failed, or robots.txt disallows the URL (it isn't requested). */
+    status: number | null;
+    /** Reason phrase, or 'Blocked by robots.txt'. */
+    statusText: string;
+    error: string | null;
+    /** The `Location` of a 3xx, absolute. Redirects aren't followed, as for internal URLs. */
+    redirectUrl: string | null;
+    responseTimeMs: number | null;
+}
+
+/** Choices for listing anchor texts and external URLs. */
+export type AnchorFilter = 'all' | 'empty' | 'generic';
+export type ExternalFilter = 'all' | 'ok' | 'redirect' | 'broken' | 'blocked' | 'unchecked';
+
+export interface ListQuery<F extends string> {
+    filter: F;
+    /** Case-insensitive substring of the anchor text or URL; '' for all. */
+    search: string;
+    limit: number;
+}
+
+/** One anchor text, across every link that uses it. */
+export interface AnchorRow {
+    anchor: string;
+    kind: AnchorKind;
+    links: number;
+    /** Distinct pages the links are on. */
+    pages: number;
+    /** Distinct URLs they point to. */
+    targets: number;
+}
+
+/** One external URL with what it answered (null fields: not checked) and how often it's linked. */
+export interface ExternalRow extends Omit<ExternalCheck, 'url'> {
+    url: string;
+    /** false until the check of this URL has finished; then the other fields are what it answered. */
+    checked: boolean;
+    links: number;
+    pages: number;
+}
+
+export interface ListResult<F extends string, R> {
+    /** Rows matching the query; `rows` holds the first `limit` of them. */
+    total: number;
+    rows: R[];
+    /** Rows per filter, the search applied, for the filter menu. */
+    counts: Record<F, number>;
+}
+
 /** A row of the broken-link export: a link whose target answered 4xx/5xx or failed. Its keys are the CSV's header. */
 export interface BrokenLink {
     brokenUrl: string;
+    /** 'Internal' (crawled) or 'External' (checked after the crawl). */
+    type: 'Internal' | 'External';
     status: number | null;
     statusText: string;
     error: string | null;
@@ -213,6 +284,8 @@ export interface CrawlProgress {
     status: CrawlStatus;
     crawled: number;
     message?: string;
+    /** Set while external links are being checked, after the pages are crawled. */
+    external?: { checked: number; total: number };
 }
 
 /** IPC channel names, shared by main and preload so the two sides can't drift apart. */
@@ -220,6 +293,9 @@ export const IPC = {
     startCrawl: 'crawl:start',
     stopCrawl: 'crawl:stop',
     getLinks: 'crawl:links',
+    getAnchorLinks: 'crawl:anchor-links',
+    getAnchors: 'crawl:anchors',
+    getExternalLinks: 'crawl:external-links',
     exportCsv: 'export:csv',
     exportBrokenLinks: 'export:broken-links',
     results: 'crawl:results',
@@ -233,6 +309,12 @@ export interface ScreamingApi {
     stopCrawl(): Promise<void>;
     /** The first `limit` links to or from a page of the current crawl; works while it's running too. */
     getLinks(url: string, direction: LinkDirection, limit: number): Promise<LinkList>;
+    /** The first `limit` links of the current crawl with exactly this anchor text. */
+    getAnchorLinks(anchor: string, limit: number): Promise<LinkList>;
+    /** Anchor texts of the current crawl, the most used first. */
+    getAnchors(query: ListQuery<AnchorFilter>): Promise<ListResult<AnchorFilter, AnchorRow>>;
+    /** External URLs linked in the current crawl, the most linked first, with their check results. */
+    getExternalLinks(query: ListQuery<ExternalFilter>): Promise<ListResult<ExternalFilter, ExternalRow>>;
     exportCsv(rows: PageResult[]): Promise<string | null>;
     /** Saves every broken link with the page it's on; resolves with the file's path, or null if cancelled. */
     exportBrokenLinks(): Promise<string | null>;

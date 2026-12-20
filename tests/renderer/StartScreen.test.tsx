@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import type { CrawlOptions } from '@shared/types';
 import { StartScreen } from '../../src/renderer/src/StartScreen';
 
-const initial: CrawlOptions = { startUrl: 'https://', maxPages: 500, maxDepth: 10, concurrency: 10, renderJs: true, userAgent: '' };
+const initial: CrawlOptions = { startUrl: 'https://', maxPages: 500, maxDepth: 10, concurrency: 10, renderJs: true, userAgent: '', checkExternalLinks: false };
 
 const setup = (overrides: Partial<CrawlOptions> = {}) => {
     const onStart = vi.fn();
@@ -33,8 +33,9 @@ describe('StartScreen', () => {
         type('Depth', '2');
         type('Threads', '4');
         fireEvent.click(field('Render JavaScript'));
+        fireEvent.click(field('Check external links'));
         fireEvent.click(screen.getByRole('button', { name: 'Start' }));
-        expect(onStart).toHaveBeenCalledWith({ startUrl: 'https://example.com', maxPages: 50, maxDepth: 2, concurrency: 4, renderJs: false, userAgent: '' });
+        expect(onStart).toHaveBeenCalledWith({ startUrl: 'https://example.com', maxPages: 50, maxDepth: 2, concurrency: 4, renderJs: false, userAgent: '', checkExternalLinks: true });
     });
 
     it('offers Chrome (the default) and Custom User-Agent options', () => {

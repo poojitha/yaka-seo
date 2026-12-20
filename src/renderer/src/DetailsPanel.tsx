@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { LinkList, LinkRow, PageResult } from '@shared/types';
 import { ipcMessage } from './ipc';
 
@@ -59,7 +59,14 @@ export function DetailsPanel({ row, running, onSelectUrl }: Props) {
                     </dl>
                 ) : (
                     // The key starts a new list, back at the first page of links, for another URL or direction.
-                    <LinkTable key={`${tab} ${row.url}`} url={row.url} direction={tab} running={running} onSelectUrl={onSelectUrl} />
+                    <LinkTable
+                        key={`${tab} ${row.url}`}
+                        load={(limit) => window.api.getLinks(row.url, tab, limit)}
+                        reloadKey={running}
+                        show={tab === 'in' ? { from: true, anchor: true } : { to: true, anchor: true }}
+                        empty={tab === 'in' ? `No crawled page links here${running ? ' yet' : ''}.` : 'No links on this page.'}
+                        onSelectUrl={onSelectUrl}
+                    />
                 )}
             </div>
         </div>
@@ -67,21 +74,29 @@ export function DetailsPanel({ row, running, onSelectUrl }: Props) {
 }
 
 interface LinkTableProps {
-    url: string;
-    direction: 'in' | 'out';
-    running: boolean;
+    /** Fetches the first `limit` links. Read when the list loads, so a new function alone doesn't reload it. */
+    load: (limit: number) => Promise<LinkList>;
+    /** The list is read again whenever this changes (a running crawl adds links). */
+    reloadKey: unknown;
+    /** Columns besides Rel and Found in: the linking page, the target with its status, the anchor text. */
+    show: { from?: boolean; to?: boolean; anchor?: boolean };
+    empty: string;
+    /** Selects a crawled URL. */
     onSelectUrl: (url: string) => void;
 }
 
-function LinkTable({ url, direction, running, onSelectUrl }: LinkTableProps) {
+/** A list of stored links, a page at a time. Give it a `key` that changes with what it lists. */
+export function LinkTable({ load, reloadKey, show, empty, onSelectUrl }: LinkTableProps) {
     const [limit, setLimit] = useState(PAGE_SIZE);
     const [list, setList] = useState<LinkList | null>(null);
     const [error, setError] = useState('');
+    const loadRef = useRef(load);
+    loadRef.current = load;
 
     useEffect(() => {
         // A slow answer for a list that has since been replaced is ignored.
         let current = true;
-        window.api.getLinks(url, direction, limit).then(
+        loadRef.current(limit).then(
             (result) => {
                 if (!current) return;
                 setList(result);
@@ -92,56 +107,52 @@ function LinkTable({ url, direction, running, onSelectUrl }: LinkTableProps) {
         return () => {
             current = false;
         };
-    }, [url, direction, limit, running]);
+    }, [limit, reloadKey]);
 
     if (error) return <p className="m-0 px-3 py-2 text-bad">{error}</p>;
     if (!list) return <p className="m-0 px-3 py-2 text-muted">Loading links…</p>;
-    if (list.total === 0) {
-        const none = direction === 'in' ? 'No crawled page links here' : 'No links on this page';
-        return (
-            <p className="m-0 px-3 py-2 text-muted">
-                {none}
-                {direction === 'in' && running ? ' yet.' : '.'}
-            </p>
-        );
-    }
+    if (list.total === 0) return <p className="m-0 px-3 py-2 text-muted">{empty}</p>;
 
     const th = 'sticky top-0 bg-surface-2 px-3 py-1.5 text-left font-semibold';
     const td = 'px-3 py-1.5 align-top';
+    const url = (href: string, clickable: boolean) =>
+        clickable ? (
+            <button type="button" className="border-0 bg-transparent p-0 text-left text-info hover:underline" onClick={() => onSelectUrl(href)}>
+                {href}
+            </button>
+        ) : (
+            href
+        );
     return (
         <>
             <table className="w-full border-collapse text-[13px]">
                 <thead>
                     <tr>
-                        <th className={th}>{direction === 'in' ? 'From' : 'To'}</th>
-                        {direction === 'out' && <th className={th}>Status</th>}
-                        <th className={th}>Anchor text</th>
+                        {show.from && <th className={th}>From</th>}
+                        {show.to && <th className={th}>To</th>}
+                        {show.to && <th className={th}>Status</th>}
+                        {show.anchor && <th className={th}>Anchor text</th>}
                         <th className={th}>Rel</th>
                         <th className={th}>Found in</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {list.rows.map((link, i) => {
-                        const other = direction === 'in' ? link.source : link.target;
-                        const fragment = direction === 'out' && link.fragment ? `#${link.fragment}` : '';
-                        return (
-                            <tr key={i} className="border-b border-line even:bg-surface-2">
+                    {list.rows.map((link, i) => (
+                        <tr key={i} className="border-b border-line even:bg-surface-2">
+                            {show.from && <td className={`${td} break-all`}>{url(link.source, true)}</td>}
+                            {show.to && (
                                 <td className={`${td} break-all`}>
-                                    {direction === 'in' || link.targetCrawled ? (
-                                        <button type="button" className="border-0 bg-transparent p-0 text-left text-info hover:underline" onClick={() => onSelectUrl(other)}>
-                                            {other + fragment}
-                                        </button>
-                                    ) : (
-                                        other + fragment
-                                    )}
+                                    {/* The fragment isn't part of the URL, so it isn't selectable either. */}
+                                    {url(link.target, link.targetCrawled)}
+                                    {link.fragment && `#${link.fragment}`}
                                 </td>
-                                {direction === 'out' && <td className={`${td} whitespace-nowrap ${isBroken(link) ? 'text-bad' : ''}`}>{targetStatus(link)}</td>}
-                                <td className={td}>{link.anchor || <span className="text-muted">(empty)</span>}</td>
-                                <td className={td}>{link.rel}</td>
-                                <td className={`${td} whitespace-nowrap`}>{link.jsOnly ? 'JavaScript' : 'HTML'}</td>
-                            </tr>
-                        );
-                    })}
+                            )}
+                            {show.to && <td className={`${td} whitespace-nowrap ${isBroken(link) ? 'text-bad' : ''}`}>{targetStatus(link)}</td>}
+                            {show.anchor && <td className={td}>{link.anchor || <span className="text-muted">(empty)</span>}</td>}
+                            <td className={td}>{link.rel}</td>
+                            <td className={`${td} whitespace-nowrap`}>{link.jsOnly ? 'JavaScript' : 'HTML'}</td>
+                        </tr>
+                    ))}
                 </tbody>
             </table>
             {list.rows.length < list.total && (
@@ -159,7 +170,7 @@ function LinkTable({ url, direction, running, onSelectUrl }: LinkTableProps) {
 const isBroken = (link: LinkRow) => link.targetError !== null || (link.targetStatus ?? 0) >= 400;
 
 function targetStatus(link: LinkRow) {
-    if (!link.targetCrawled) return 'Not crawled';
+    if (!link.targetCrawled && !link.targetChecked) return 'Not crawled';
     // No status: the request failed, or robots.txt blocked it (which its status text says).
     if (link.targetStatus === null) return link.targetError !== null ? 'Failed' : link.targetStatusText;
     return `${link.targetStatus} ${link.targetStatusText}`.trim();

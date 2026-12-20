@@ -60,6 +60,7 @@ export function CrawlingScreen({ startUrl, maxPages, progress, currentUrl, crawl
                     </div>
                     <div className="crawl-count">
                         {crawled} {crawled === 1 ? 'page' : 'pages'} crawled{!done && ` (max ${maxPages})`}
+                        {!done && progress.external && ` · checking external links: ${progress.external.checked} / ${progress.external.total}`}
                     </div>
                 </div>
 

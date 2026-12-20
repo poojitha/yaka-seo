@@ -1,11 +1,11 @@
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { app, BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
-import { IPC, type CrawlOptions, type CrawlProgress, type PageLink, type PageResult } from '@shared/types';
+import { IPC, type CrawlOptions, type CrawlProgress, type ExternalCheck, type PageLink, type PageResult } from '@shared/types';
 import { SiteCrawler } from './crawler';
 import { toCsv } from './csv';
 import { CrawlStore } from './store';
-import { parseCrawlOptions, parseLinkQuery } from './validate';
+import { parseAnchorLinkQuery, parseAnchorQuery, parseCrawlOptions, parseExternalQuery, parseLinkQuery } from './validate';
 // electron-vite copies ?asset imports into out/ and resolves them to a file path at runtime.
 import icon from '../../resources/icon.png?asset';
 
@@ -17,7 +17,7 @@ if (app.isPackaged) process.env.PLAYWRIGHT_BROWSERS_PATH = join(process.resource
 const crawler = new SiteCrawler();
 let mainWindow: BrowserWindow | null = null;
 /** State of the crawl in progress, shared by the start and stop handlers. */
-let current: { crawled: number; stopping: boolean } | null = null;
+let current: { crawled: number; stopping: boolean; external?: CrawlProgress['external'] } | null = null;
 /** The database of the crawl the UI is showing, running or done, or null. */
 let store: CrawlStore | null = null;
 /** Why `store` is missing or incomplete, if it is. */
@@ -82,7 +82,7 @@ ipcMain.handle(IPC.startCrawl, async (event, input: unknown) => {
     const options = parseCrawlOptions(input);
     if (crawler.isRunning) throw new Error('A crawl is already running');
 
-    const state = { crawled: 0, stopping: false };
+    const state: NonNullable<typeof current> = { crawled: 0, stopping: false };
     current = state;
     const status = () => (state.stopping ? 'stopping' : 'running');
 
@@ -95,24 +95,42 @@ ipcMain.handle(IPC.startCrawl, async (event, input: unknown) => {
 
     // Batch results so a fast crawl doesn't flood the renderer with one IPC message per page.
     let buffer: { row: PageResult; links: PageLink[] }[] = [];
+    let checks: ExternalCheck[] = [];
+    const progress = (): CrawlProgress => withStoreError({ status: status(), crawled: state.crawled, ...(state.external && { external: state.external }) });
     const flush = () => {
+        if (checks.length > 0) {
+            const batch = checks;
+            checks = [];
+            tryStore(() => store?.addExternalChecks(batch));
+            // The checks only change the store, so the progress is all the renderer hears of them.
+            if (buffer.length === 0) sendProgress(progress());
+        }
         if (buffer.length === 0) return;
         const pages = buffer;
         buffer = [];
         // Saved first, so a row the user can click already has its links.
         tryStore(() => store?.addPages(pages));
         send(IPC.results, pages.map((p) => p.row));
-        sendProgress(withStoreError({ status: status(), crawled: state.crawled }));
+        sendProgress(progress());
     };
     const timer = setInterval(flush, 250);
 
     sendProgress({ status: 'running', crawled: 0 });
     // Not awaited: the renderer gets results via events and shouldn't block on the whole crawl.
     crawler
-        .run(options, (row, links) => {
-            state.crawled++;
-            buffer.push({ row, links });
-        })
+        .run(
+            options,
+            (row, links) => {
+                state.crawled++;
+                buffer.push({ row, links });
+            },
+            (check, checked, total) => {
+                state.external = { checked, total };
+                if (check) checks.push(check);
+                // The start, so the UI shows the checks before the first one is done.
+                else sendProgress(progress());
+            },
+        )
         .then((analysis) => {
             flush();
             // Before the final status, so the UI has inlinks, link scores and near duplicates when it says "complete".
@@ -139,7 +157,7 @@ ipcMain.handle(IPC.stopCrawl, (event) => {
     checkSender(event);
     if (!current || current.stopping) return;
     current.stopping = true;
-    sendProgress({ status: 'stopping', crawled: current.crawled });
+    sendProgress({ status: 'stopping', crawled: current.crawled, ...(current.external && { external: current.external }) });
     crawler.stop();
 });
 
@@ -147,6 +165,22 @@ ipcMain.handle(IPC.getLinks, (event, ...args: unknown[]) => {
     checkSender(event);
     const { url, direction, limit } = parseLinkQuery(args[0], args[1], args[2]);
     return readableStore().links(url, direction, limit);
+});
+
+ipcMain.handle(IPC.getAnchorLinks, (event, ...args: unknown[]) => {
+    checkSender(event);
+    const { anchor, limit } = parseAnchorLinkQuery(args[0], args[1]);
+    return readableStore().anchorLinks(anchor, limit);
+});
+
+ipcMain.handle(IPC.getAnchors, (event, query: unknown) => {
+    checkSender(event);
+    return readableStore().anchors(parseAnchorQuery(query));
+});
+
+ipcMain.handle(IPC.getExternalLinks, (event, query: unknown) => {
+    checkSender(event);
+    return readableStore().externalLinks(parseExternalQuery(query));
 });
 
 /** Asks where to save, then writes the rows as CSV. Returns the path, or null if cancelled. */

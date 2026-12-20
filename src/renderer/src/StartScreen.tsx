@@ -64,6 +64,7 @@ export function StartScreen({ initial, onStart, onClose }: Props) {
     const [maxDepth, setMaxDepth] = useState(initial.maxDepth);
     const [concurrency, setConcurrency] = useState(initial.concurrency);
     const [renderJs, setRenderJs] = useState(initial.renderJs);
+    const [checkExternalLinks, setCheckExternalLinks] = useState(initial.checkExternalLinks);
     const [uaMode, setUaMode] = useState<UaMode>(uaModeOf(initial.userAgent));
     const [customUa, setCustomUa] = useState(uaModeOf(initial.userAgent) === 'custom' ? initial.userAgent : '');
     const [error, setError] = useState('');
@@ -83,7 +84,7 @@ export function StartScreen({ initial, onStart, onClose }: Props) {
             return;
         }
         const userAgent = uaMode === 'browser' ? '' : customUa.trim();
-        onStart({ startUrl, maxPages, maxDepth, concurrency, renderJs, userAgent });
+        onStart({ startUrl, maxPages, maxDepth, concurrency, renderJs, userAgent, checkExternalLinks });
     };
 
     return (
@@ -159,6 +160,13 @@ export function StartScreen({ initial, onStart, onClose }: Props) {
                         <Check size={15} strokeWidth={3} />
                     </span>
                     Render JavaScript
+                </label>
+                <label className="check" title="After the crawl, request each linked URL on other sites once, to find broken links">
+                    <span className="checkbox">
+                        <input type="checkbox" checked={checkExternalLinks} onChange={(e) => setCheckExternalLinks(e.target.checked)} />
+                        <Check size={15} strokeWidth={3} />
+                    </span>
+                    Check external links
                 </label>
                 {error && <div className="error">{error}</div>}
                 <button type="submit" className="start-button">

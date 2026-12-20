@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { log } from 'crawlee';
-import type { CrawlOptions, PageLink, PageResult } from '@shared/types';
+import type { CrawlOptions, ExternalCheck, PageLink, PageResult } from '@shared/types';
 import { co2Milligrams } from '../../src/main/carbon';
 import { SiteCrawler } from '../../src/main/crawler';
 import { CrawlStore } from '../../src/main/store';
@@ -96,6 +96,13 @@ const routes: Record<string, Route> = {
             '<title>Home</title><meta name="description" content="Home page">',
         )(req, res),
     '/a': page(`<h1>A</h1>${links('/a/deep')}`, '<title>A</title>'),
+    // External links (localhost is another host), one broken and one robots.txt disallows, and anchor text issues.
+    '/outbound': (req, res) =>
+        page(
+            `${links(`http://localhost:${port}/a`, `http://localhost:${port}/gone`, `http://localhost:${port}/private/x`)}
+             <a href="/a">Read more »</a> <a href="/a"><img src="/x.png"></a> <a href="http://localhost:${port}/gone">Old page</a>`,
+            '<title>Outbound</title>',
+        )(req, res),
     '/a/deep': page(links('/a/deep/deeper'), '<title>Deep</title>'),
     '/a/deep/deeper': page('<p>leaf</p>', '<title>Deeper</title>'),
     '/b': page('<p>b</p>', '<title>B</title><meta name="robots" content="noindex">'),
@@ -333,22 +340,50 @@ beforeEach(() => {
     userAgents = new Map();
 });
 
-const defaults: Omit<CrawlOptions, 'startUrl'> = { maxPages: 100, maxDepth: 10, concurrency: 5, renderJs: false, userAgent: '' };
+const defaults: Omit<CrawlOptions, 'startUrl'> = { maxPages: 100, maxDepth: 10, concurrency: 5, renderJs: false, userAgent: '', checkExternalLinks: false };
 
 async function crawl(path: string, options: Partial<CrawlOptions> = {}, crawler = new SiteCrawler()) {
     const rows: PageResult[] = [];
     const links = new Map<string, PageLink[]>();
-    const analysis = await crawler.run({ ...defaults, startUrl: origin + path, ...options }, (r, l) => {
-        rows.push(r);
-        links.set(r.url, l);
-    });
+    const checks: ExternalCheck[] = [];
+    const analysis = await crawler.run(
+        { ...defaults, startUrl: origin + path, ...options },
+        (r, l) => {
+            rows.push(r);
+            links.set(r.url, l);
+        },
+        (check) => check && checks.push(check),
+    );
     const byPath = new Map(rows.map((r) => [new URL(r.url).pathname, r]));
     /** Post-crawl fields for a path. */
     const analysed = (p: string) => analysis[byPath.get(p)!.url];
-    return { rows, byPath, paths: [...byPath.keys()].sort(), analysis, analysed, links };
+    return { rows, byPath, paths: [...byPath.keys()].sort(), analysis, analysed, links, checks };
 }
 
 describe('SiteCrawler (fast HTML mode)', () => {
+    it('checks each external link target once after the crawl, and counts each page\'s broken ones', async () => {
+        const { byPath, analysed, checks } = await crawl('/outbound', { maxDepth: 0, checkExternalLinks: true });
+        const ext = (path: string) => `http://localhost:${port}${path}`;
+        expect(checks.map((c) => [c.url, c.status, c.statusText]).sort()).toEqual([
+            [ext('/a'), 200, 'OK'],
+            [ext('/gone'), 404, 'Not Found'],
+            [ext('/private/x'), null, 'Blocked by robots.txt'],
+        ]);
+        expect(analysed('/outbound').brokenExternalOutlinks).toBe(1);
+        expect(byPath.get('/outbound')).toMatchObject({ genericAnchorLinks: 1, emptyAnchorLinks: 1 });
+    });
+
+    it('checks no external links when the option is off, or the crawl was stopped', async () => {
+        const off = await crawl('/outbound', { maxDepth: 0 });
+        expect(off.checks).toEqual([]);
+        expect(off.analysed('/outbound').brokenExternalOutlinks).toBeNull();
+
+        const crawler = new SiteCrawler();
+        const stopped = crawl('/outbound', { maxDepth: 0, checkExternalLinks: true }, crawler);
+        crawler.stop();
+        expect((await stopped).checks).toEqual([]);
+    });
+
     it('crawls every in-scope page and reports each exactly once', async () => {
         const { rows, paths } = await crawl('/');
         expect(paths).toEqual(['/', '/a', '/a/deep', '/a/deep/deeper', '/b', '/broken', '/c', '/missing', '/private/secret', '/redirect', '/xrobots']);
@@ -674,7 +709,7 @@ describe('SiteCrawler (fast HTML mode)', () => {
         await crawl('/a', { maxDepth: 0, userAgent: 'Mozilla/5.0 (compatible; TestBot/1.0)' });
         expect(userAgents.get('/a')).toBe('Mozilla/5.0 (compatible; TestBot/1.0)');
 
-        await crawl('/a', { maxDepth: 0, userAgent: '' });
+        await crawl('/a', { maxDepth: 0, userAgent: '', checkExternalLinks: false });
         expect(userAgents.get('/a')).toMatch(/Chrome\//);
     });
 
@@ -785,7 +820,7 @@ describe('SiteCrawler (Render JavaScript mode)', () => {
         await crawl('/a', { renderJs: true, maxDepth: 0, userAgent: 'Mozilla/5.0 (compatible; TestBot/1.0)' });
         expect(userAgents.get('/a')).toBe('Mozilla/5.0 (compatible; TestBot/1.0)');
 
-        await crawl('/a', { renderJs: true, maxDepth: 0, userAgent: '' });
+        await crawl('/a', { renderJs: true, maxDepth: 0, userAgent: '', checkExternalLinks: false });
         expect(userAgents.get('/a')).toMatch(/Chrome\//);
         expect(userAgents.get('/a')).not.toMatch(/Headless/);
     });

@@ -6,6 +6,7 @@ const page = (path: string, links: string[] = [], extra: Partial<CrawledPage> = 
     url: U(path),
     isHtml200: true,
     links: links.map(U),
+    externalLinks: [],
     jsLinks: new Set(),
     signature: null,
     ...extra,

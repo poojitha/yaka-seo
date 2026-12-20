@@ -7,6 +7,8 @@ export interface CrawledPage {
     isHtml200: boolean;
     /** Internal link targets, one per <a> (so repeats count), absolute and without #fragment. */
     links: string[];
+    /** Distinct external link targets, absolute and without #fragment. */
+    externalLinks: string[];
     /** Internal targets that only appear after JavaScript runs (JS mode). */
     jsLinks: Set<string>;
     /** Fingerprint of the page text; null when the page isn't checked for near duplicates. */
@@ -49,8 +51,11 @@ const key = (url: string) => {
     }
 };
 
-/** Inlinks, link score and near duplicates for every crawled page, keyed by `PageResult.url`. */
-export function analyseCrawl(pages: CrawledPage[]): CrawlAnalysis {
+/**
+ * Inlinks, link score, near duplicates and broken external outlinks for every crawled page, keyed by
+ * `PageResult.url`. `brokenExternal`: the external URLs found broken, or null if external links weren't checked.
+ */
+export function analyseCrawl(pages: CrawledPage[], brokenExternal: Set<string> | null = null): CrawlAnalysis {
     const index = new Map<string, number>();
     pages.forEach((p, i) => index.set(key(p.url), i));
     const n = pages.length;
@@ -85,6 +90,7 @@ export function analyseCrawl(pages: CrawledPage[]): CrawlAnalysis {
             closestNearDuplicate: dup?.closest === undefined ? '' : pages[dup.closest].url,
             closestNearDuplicateSimilarity: dup?.closest === undefined ? null : round(dup.similarity * 100),
             nearDuplicates: page.signature ? (dup?.count ?? 0) : null,
+            brokenExternalOutlinks: brokenExternal && page.externalLinks.filter((url) => brokenExternal.has(url)).length,
         };
     });
     return analysis;

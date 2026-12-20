@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectBotProtection, extractSeo, googleXRobotsTag, linkDetails, pageLinks, refreshRedirect } from '../../src/main/extract';
+import { anchorKind, detectBotProtection, extractSeo, googleXRobotsTag, linkDetails, pageLinks, refreshRedirect } from '../../src/main/extract';
 import { loadHtml } from './test-utils';
 
 const PAGE = 'https://example.com/blog/post';
@@ -412,5 +412,22 @@ describe('linkDetails', () => {
 
     it('survives a link around deeply nested markup', () => {
         expect(details(`<a href="/x">${'<div>'.repeat(20_000)}deep`)[0].anchor).toBe('deep');
+    });
+});
+
+describe('anchorKind', () => {
+    it('finds empty and generic anchor texts, whatever their case, punctuation or arrows', () => {
+        expect(anchorKind('')).toBe('empty');
+        for (const generic of ['Click here', 'click here!', 'Read more »', 'READ MORE →', 'Learn more...', 'here', '»', '...', 'More info']) {
+            expect(anchorKind(generic), generic).toBe('generic');
+        }
+        for (const descriptive of ['Read more about pricing', 'Pricing plans', 'Contact us', 'Here comes the sun']) {
+            expect(anchorKind(descriptive), descriptive).toBe('');
+        }
+    });
+
+    it('counts a page\'s empty and generic anchors', () => {
+        const $ = loadHtml('<body><a href="/a">Click here</a><a href="/b"></a><a href="/c"><img src="x.png"></a><a href="/d"><img src="x.png" alt="Logo"></a><a href="mailto:x@y.z"></a></body>');
+        expect(extractSeo($, 'https://example.com/', 200, {})).toMatchObject({ genericAnchorLinks: 1, emptyAnchorLinks: 2 });
     });
 });

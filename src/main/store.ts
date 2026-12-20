@@ -2,12 +2,30 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { BrokenLink, CrawlAnalysis, CrawlOptions, LinkDirection, LinkList, LinkRow, PageLink, PageResult } from '@shared/types';
+import type {
+    AnchorFilter,
+    AnchorKind,
+    AnchorRow,
+    BrokenLink,
+    CrawlAnalysis,
+    CrawlOptions,
+    ExternalCheck,
+    ExternalFilter,
+    ExternalRow,
+    LinkDirection,
+    LinkList,
+    LinkRow,
+    ListQuery,
+    ListResult,
+    PageLink,
+    PageResult,
+} from '@shared/types';
+import { anchorKind } from './extract';
 
 /** Crawl files kept in the folder, the new one included; older ones are deleted when a crawl starts. */
 export const KEEP_CRAWLS = 10;
 /** Stored as `PRAGMA user_version`; raise it when the tables change, so older files can be recognised. */
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 /** URL and anchor ids remembered between lookups: a site's menu repeats the same few hundred on every page. */
 const MAX_CACHED_IDS = 50_000;
 
@@ -39,7 +57,8 @@ const SCHEMA = `
     CREATE INDEX pages_status ON pages(status_code);
     CREATE TABLE anchors (
         id          INTEGER PRIMARY KEY,
-        text        TEXT NOT NULL UNIQUE
+        text        TEXT NOT NULL UNIQUE,
+        kind        TEXT NOT NULL           -- AnchorKind: '' (descriptive), 'empty' or 'generic'
     );
     -- One row per link on a page, repeats included.
     CREATE TABLE links (
@@ -55,11 +74,24 @@ const SCHEMA = `
     ) WITHOUT ROWID;
     -- Also holds the primary key, so a page's inlinks come out in source order without sorting.
     CREATE INDEX links_target ON links(target_id);
+    CREATE INDEX links_anchor ON links(anchor_id);
+    -- What each external link target answered when checked after the crawl. No row: not checked (yet).
+    CREATE TABLE external (
+        url_id      INTEGER PRIMARY KEY REFERENCES urls(id),
+        status_code INTEGER,
+        status_text TEXT NOT NULL,
+        error       TEXT,
+        redirect_url TEXT,
+        response_ms INTEGER
+    );
 `;
 
+// A target is either crawled (pages) or an external URL checked after the crawl (external), never both.
 const LINK_COLUMNS = `
     s.url AS source, t.url AS target, a.text AS anchor, l.element, l.rel, l.fragment, l.js_only,
-    p.url_id IS NOT NULL AS crawled, p.status_code, p.error, json_extract(p.data, '$.statusText') AS status_text
+    p.url_id IS NOT NULL AS crawled, e.url_id IS NOT NULL AS checked,
+    coalesce(p.status_code, e.status_code) AS status_code, coalesce(p.error, e.error) AS error,
+    coalesce(json_extract(p.data, '$.statusText'), e.status_text) AS status_text
 `;
 /** CROSS JOIN fixes the join order: the links first, then a lookup by id for everything else. */
 const LINK_JOINS = `
@@ -67,6 +99,7 @@ const LINK_JOINS = `
     CROSS JOIN urls t ON t.id = l.target_id
     CROSS JOIN anchors a ON a.id = l.anchor_id
     LEFT JOIN pages p ON p.url_id = l.target_id
+    LEFT JOIN external e ON e.url_id = l.target_id
 `;
 /** The side of a link the looked-up page is on. A page's links to itself aren't inlinks, as in the Inlinks column. */
 const LINK_WHERE: Record<LinkDirection, string> = {
@@ -75,6 +108,24 @@ const LINK_WHERE: Record<LinkDirection, string> = {
 };
 
 type SqlRow = Record<string, string | number | null>;
+
+/** Each filter of the anchor and external lists as a SQL condition (on `a`: anchors; `e`: external). */
+const ANCHOR_WHERE: Record<AnchorFilter, string> = { all: '1', empty: "a.kind = 'empty'", generic: "a.kind = 'generic'" };
+const EXTERNAL_WHERE: Record<ExternalFilter, string> = {
+    all: '1',
+    ok: 'e.status_code < 300',
+    redirect: 'e.status_code BETWEEN 300 AND 399',
+    broken: 'e.error IS NOT NULL OR e.status_code >= 400',
+    blocked: 'e.url_id IS NOT NULL AND e.status_code IS NULL AND e.error IS NULL',
+    unchecked: 'e.url_id IS NULL',
+};
+/** Rows of each filter, as one SELECT's columns. */
+const countColumns = (where: Record<string, string>) =>
+    Object.entries(where)
+        .map(([id, cond]) => `coalesce(sum(${cond}), 0) AS "${id}"`)
+        .join(', ');
+/** Case-insensitive substring match (ASCII letters only: SQLite's lower() leaves others as they are). */
+const MATCHES = (column: string) => `instr(lower(${column}), lower(?)) > 0`;
 
 const toLinkRow = (r: SqlRow): LinkRow => ({
     source: r.source as string,
@@ -85,6 +136,7 @@ const toLinkRow = (r: SqlRow): LinkRow => ({
     fragment: (r.fragment ?? '') as string,
     jsOnly: r.js_only === 1,
     targetCrawled: r.crawled === 1,
+    targetChecked: r.checked === 1,
     targetStatus: r.status_code as number | null,
     targetStatusText: (r.status_text ?? '') as string,
     targetError: r.error as string | null,
@@ -101,6 +153,7 @@ export class CrawlStore {
     private readonly selectAnchor: StatementSync;
     private readonly insertPage: StatementSync;
     private readonly insertLink: StatementSync;
+    private readonly insertExternal: StatementSync;
     // Tracked here: DatabaseSync's isOpen and isTransaction are missing in the older Node 22 the tests may run on.
     private closed = false;
     private readonly urlIds = new Map<string, number>();
@@ -112,11 +165,14 @@ export class CrawlStore {
     ) {
         this.insertUrl = db.prepare('INSERT INTO urls (url, internal) VALUES (?, ?)');
         this.selectUrl = db.prepare('SELECT id FROM urls WHERE url = ?');
-        this.insertAnchor = db.prepare('INSERT INTO anchors (text) VALUES (?)');
+        this.insertAnchor = db.prepare('INSERT INTO anchors (text, kind) VALUES (?, ?)');
         this.selectAnchor = db.prepare('SELECT id FROM anchors WHERE text = ?');
         this.insertPage = db.prepare('INSERT INTO pages (url_id, status_code, error, indexable, depth, data) VALUES (?, ?, ?, ?, ?, ?)');
         this.insertLink = db.prepare(
             'INSERT INTO links (source_id, position, target_id, anchor_id, element, rel, fragment, js_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        );
+        this.insertExternal = db.prepare(
+            'INSERT OR REPLACE INTO external (url_id, status_code, status_text, error, redirect_url, response_ms) VALUES (?, ?, ?, ?, ?, ?)',
         );
     }
 
@@ -168,6 +224,15 @@ export class CrawlStore {
         });
     }
 
+    /** Saves a batch of external link check results. */
+    addExternalChecks(checks: ExternalCheck[]) {
+        this.transaction(() => {
+            for (const c of checks) {
+                this.insertExternal.run(this.urlId(c.url, false), c.status, c.statusText, c.error, c.redirectUrl, c.responseTimeMs);
+            }
+        });
+    }
+
     /** Fills in the post-crawl fields of the saved pages. */
     applyAnalysis(analysis: CrawlAnalysis) {
         const entries = Object.entries(analysis);
@@ -198,26 +263,100 @@ export class CrawlStore {
         return { total, rows: rows.map(toLinkRow) };
     }
 
-    /**
-     * Every link to a URL that answered 4xx/5xx or failed: the same URLs as the "4xx / 5xx / Failed" filter, so one
-     * robots.txt blocks isn't broken. Grouped by target.
-     */
-    brokenLinks(): BrokenLink[] {
+    /** The first `limit` links with exactly this anchor text, and how many there are. */
+    anchorLinks(anchor: string, limit: number): LinkList {
+        const id = (this.selectAnchor.get(anchor) as { id: number } | undefined)?.id;
+        if (id === undefined) return { total: 0, rows: [] };
+        const { total } = this.db.prepare('SELECT count(*) AS total FROM links WHERE anchor_id = ?').get(id) as { total: number };
+        const rows = this.db
+            .prepare(`SELECT ${LINK_COLUMNS} FROM links l ${LINK_JOINS} WHERE l.anchor_id = ? ORDER BY l.source_id, l.position LIMIT ?`)
+            .all(id, limit) as SqlRow[];
+        return { total, rows: rows.map(toLinkRow) };
+    }
+
+    /** Anchor texts with how many links, pages and targets use each, the most used first. */
+    anchors({ filter, search, limit }: ListQuery<AnchorFilter>): ListResult<AnchorFilter, AnchorRow> {
+        const counts = this.db.prepare(`SELECT ${countColumns(ANCHOR_WHERE)} FROM anchors a WHERE ${MATCHES('a.text')}`).get(search) as Record<AnchorFilter, number>;
         const rows = this.db
             .prepare(
-                `SELECT t.url AS target, p.status_code, p.error, json_extract(p.data, '$.statusText') AS status_text,
-                        s.url AS source, a.text AS anchor, l.rel, l.js_only
-                 FROM pages p
-                 CROSS JOIN links l ON l.target_id = p.url_id
-                 CROSS JOIN urls t ON t.id = p.url_id
-                 CROSS JOIN urls s ON s.id = l.source_id
-                 CROSS JOIN anchors a ON a.id = l.anchor_id
-                 WHERE p.error IS NOT NULL OR p.status_code >= 400
-                 ORDER BY t.url, s.url, l.position`,
+                `SELECT a.text, a.kind, count(*) AS links, count(DISTINCT l.source_id) AS pages, count(DISTINCT l.target_id) AS targets
+                 FROM anchors a CROSS JOIN links l ON l.anchor_id = a.id
+                 WHERE (${ANCHOR_WHERE[filter]}) AND ${MATCHES('a.text')}
+                 GROUP BY a.id ORDER BY links DESC, a.text LIMIT ?`,
+            )
+            .all(search, limit) as SqlRow[];
+        return {
+            total: counts[filter],
+            counts: { ...counts },
+            rows: rows.map((r) => ({
+                anchor: r.text as string,
+                kind: r.kind as AnchorKind,
+                links: r.links as number,
+                pages: r.pages as number,
+                targets: r.targets as number,
+            })),
+        };
+    }
+
+    /** External link targets with their check results and how often they're linked, the most linked first. */
+    externalLinks({ filter, search, limit }: ListQuery<ExternalFilter>): ListResult<ExternalFilter, ExternalRow> {
+        // Every external URL is a link target: only links add them.
+        const from = `FROM urls u LEFT JOIN external e ON e.url_id = u.id WHERE u.internal = 0 AND ${MATCHES('u.url')}`;
+        const counts = this.db.prepare(`SELECT ${countColumns(EXTERNAL_WHERE)} ${from}`).get(search) as Record<ExternalFilter, number>;
+        const rows = this.db
+            .prepare(
+                `SELECT u.url, e.url_id IS NOT NULL AS checked, e.status_code, e.status_text, e.error, e.redirect_url, e.response_ms,
+                        (SELECT count(*) FROM links l WHERE l.target_id = u.id) AS links,
+                        (SELECT count(DISTINCT l.source_id) FROM links l WHERE l.target_id = u.id) AS pages
+                 ${from} AND (${EXTERNAL_WHERE[filter]})
+                 ORDER BY links DESC, u.url LIMIT ?`,
+            )
+            .all(search, limit) as SqlRow[];
+        return {
+            total: counts[filter],
+            counts: { ...counts },
+            rows: rows.map((r) => ({
+                url: r.url as string,
+                checked: r.checked === 1,
+                status: r.status_code as number | null,
+                statusText: (r.status_text ?? '') as string,
+                error: r.error as string | null,
+                redirectUrl: r.redirect_url as string | null,
+                responseTimeMs: r.response_ms as number | null,
+                links: r.links as number,
+                pages: r.pages as number,
+            })),
+        };
+    }
+
+    /**
+     * Every link to a URL that answered 4xx/5xx or failed: crawled URLs (the same as the "4xx / 5xx / Failed" filter,
+     * so one robots.txt blocks isn't broken), then checked external ones. Grouped by target.
+     */
+    brokenLinks(): BrokenLink[] {
+        const select = (type: string, columns: string, from: string, where: string) =>
+            `SELECT '${type}' AS type, t.url AS target, ${columns}, s.url AS source, a.text AS anchor, l.rel, l.js_only, l.position
+             FROM ${from}
+             CROSS JOIN urls t ON t.id = l.target_id
+             CROSS JOIN urls s ON s.id = l.source_id
+             CROSS JOIN anchors a ON a.id = l.anchor_id
+             WHERE ${where}`;
+        const rows = this.db
+            .prepare(
+                `${select(
+                    'Internal',
+                    "p.status_code, p.error, json_extract(p.data, '$.statusText') AS status_text",
+                    'pages p CROSS JOIN links l ON l.target_id = p.url_id',
+                    'p.error IS NOT NULL OR p.status_code >= 400',
+                )}
+                 UNION ALL
+                 ${select('External', 'e.status_code, e.error, e.status_text', 'external e CROSS JOIN links l ON l.target_id = e.url_id', EXTERNAL_WHERE.broken)}
+                 ORDER BY type DESC, target, source, position`,
             )
             .all() as SqlRow[];
         return rows.map((r) => ({
             brokenUrl: r.target as string,
+            type: r.type as BrokenLink['type'],
             status: r.status_code as number | null,
             statusText: (r.status_text ?? '') as string,
             error: r.error as string | null,
@@ -257,7 +396,7 @@ export class CrawlStore {
     }
 
     private anchorId(text: string) {
-        return cachedId(this.anchorIds, text, this.selectAnchor, () => this.insertAnchor.run(text));
+        return cachedId(this.anchorIds, text, this.selectAnchor, () => this.insertAnchor.run(text, anchorKind(text)));
     }
 }
 

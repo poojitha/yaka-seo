@@ -1,5 +1,5 @@
 import type { CheerioRoot } from 'crawlee';
-import type { PageLink, PageResult, PostCrawlFields } from '@shared/types';
+import type { AnchorKind, PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { DESCRIPTION_FONT_PX, pixelWidth, TITLE_FONT_PX } from './pixel-width';
 
 /** Fields that don't come from the HTML and headers; the crawler fills these in. */
@@ -98,6 +98,7 @@ export function extractSeo(
     const htmlLength = rawHtmlLength ?? $.html().length;
 
     const links = pageLinks($, pageUrl);
+    const anchorKinds = resolvedLinks($, pageUrl).map(({ el }) => anchorKind(linkAnchor($, el)));
 
     const imagesMissingAlt = $('img').filter((_, el) => !clean($(el).attr('alt'))).length;
 
@@ -146,6 +147,8 @@ export function extractSeo(
         uniqueInternalLinks: new Set(links.internal).size,
         externalLinks: links.external.length,
         uniqueExternalLinks: new Set(links.external).size,
+        emptyAnchorLinks: anchorKinds.filter((k) => k === 'empty').length,
+        genericAnchorLinks: anchorKinds.filter((k) => k === 'generic').length,
         imagesMissingAlt,
     };
 }
@@ -179,20 +182,48 @@ export function pageLinks($: CheerioRoot, pageUrl: string): { internal: string[]
 /** The same links with everything stored about each. `jsTargets`: the targets that only exist after JavaScript runs. */
 export function linkDetails($: CheerioRoot, pageUrl: string, jsTargets: Set<string>): PageLink[] {
     return resolvedLinks($, pageUrl).map(({ el, href, target, internal }) => {
-        const text = clean(textWithin(el as unknown as DomNode));
-        const anchor = text || clean($(el).find('img[alt]').first().attr('alt'));
         const hash = href.indexOf('#');
         return {
             target,
             internal,
             // A link wrapped around a whole page section would otherwise store that section's text.
-            anchor: anchor.slice(0, MAX_ANCHOR_LENGTH),
+            anchor: linkAnchor($, el).slice(0, MAX_ANCHOR_LENGTH),
             element: 'a',
             rel: clean($(el).attr('rel')).toLowerCase(),
             fragment: hash === -1 ? '' : href.slice(hash + 1).trim(),
             jsOnly: jsTargets.has(target),
         };
     });
+}
+
+/** A link's visible text, or the alt text of its image if it has none; '' if neither. */
+function linkAnchor($: CheerioRoot, el: unknown): string {
+    return clean(textWithin(el as DomNode)) || clean($(el as never).find('img[alt]').first().attr('alt'));
+}
+
+/**
+ * Anchor texts that say nothing about where the link goes (English). Search engines and screen reader users read
+ * anchor text out of context, so 'Read more' on ten blog cards gives ten identical, meaningless links. Words that are
+ * also common section names ('Links', 'Articles', 'Info', 'Start') aren't listed: a menu link to one is descriptive.
+ */
+const GENERIC_ANCHORS = new Set(
+    [
+        'click', 'click here', 'click this', 'tap here', 'press here', 'here', 'go', 'go here', 'go to', 'this', 'this page',
+        'this link', 'this article', 'this site', 'this website', 'link', 'url', 'more', 'read more', 'learn more', 'see more',
+        'view more', 'show more', 'find out more', 'discover more', 'more info', 'more information', 'more details', 'details',
+        'see details', 'view details', 'read', 'read this', 'read article', 'read the article', 'read full article',
+        'read full story', 'full story', 'continue', 'continue reading', 'keep reading', 'start here', 'visit', 'visit site',
+        'visit website', 'check it out', 'check this out', 'see here',
+    ],
+);
+
+/** Whether a stored anchor text is empty, generic ('click here', 'Read more »') or descriptive (''). */
+export function anchorKind(anchor: string): AnchorKind {
+    if (anchor === '') return 'empty';
+    // Case, punctuation and arrows ('Read more →', 'Click here!') don't change what it says.
+    const words = anchor.toLowerCase().replace(/[^\p{L}\p{N}']+/gu, ' ').trim();
+    // Symbols only ('»', '...') say nothing either.
+    return words === '' || GENERIC_ANCHORS.has(words) ? 'generic' : '';
 }
 
 /** The URL relative links resolve against: the first `<base href>`, else the page itself. */

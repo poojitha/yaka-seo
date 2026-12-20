@@ -16,6 +16,9 @@ beforeEach(() => {
         exportCsv: vi.fn().mockResolvedValue('C:/out.csv'),
         exportBrokenLinks: vi.fn().mockResolvedValue('C:/broken.csv'),
         getLinks: vi.fn().mockResolvedValue({ total: 0, rows: [] }),
+        getAnchorLinks: vi.fn().mockResolvedValue({ total: 0, rows: [] }),
+        getAnchors: vi.fn().mockResolvedValue({ total: 0, rows: [], counts: { all: 0, empty: 0, generic: 0 } }),
+        getExternalLinks: vi.fn().mockResolvedValue({ total: 0, rows: [], counts: { all: 0, ok: 0, redirect: 0, broken: 0, blocked: 0, unchecked: 0 } }),
         onResults: vi.fn((cb) => {
             emitResults = cb;
             return () => {};
@@ -62,7 +65,7 @@ describe('App', () => {
     it('Start sends the options to main and shows the crawling screen with the latest URL', async () => {
         render(<App />);
         await startCrawl();
-        expect(api.startCrawl).toHaveBeenCalledWith({ startUrl: 'https://example.com/', maxPages: 500, maxDepth: 10, concurrency: 10, renderJs: true, userAgent: '' });
+        expect(api.startCrawl).toHaveBeenCalledWith({ startUrl: 'https://example.com/', maxPages: 500, maxDepth: 10, concurrency: 10, renderJs: true, userAgent: '', checkExternalLinks: true });
         expect(screen.getByRole('heading').textContent).toBe('Crawling…');
 
         act(() => emitResults(pages.slice(0, 2)));
@@ -155,7 +158,7 @@ describe('App', () => {
         expect(detail('linkScore')).toBe('');
 
         const { url, ...rest } = makeResult({ url: 'https://example.com/', inlinks: 7, linkScore: 100 });
-        const fields = { inlinks: rest.inlinks, uniqueInlinks: 2, uniqueJsInlinks: 0, percentOfTotal: 66.667, linkScore: rest.linkScore, closestNearDuplicate: '', closestNearDuplicateSimilarity: null, nearDuplicates: 0 };
+        const fields = { inlinks: rest.inlinks, uniqueInlinks: 2, uniqueJsInlinks: 0, percentOfTotal: 66.667, linkScore: rest.linkScore, closestNearDuplicate: '', closestNearDuplicateSimilarity: null, nearDuplicates: 0, brokenExternalOutlinks: 0 };
         act(() => emitAnalysis({ [url]: fields }));
         expect(detail('linkScore')).toBe('100');
         expect(detail('inlinks')).toBe('7');
@@ -171,6 +174,7 @@ describe('App', () => {
             fragment: '',
             jsOnly: false,
             targetCrawled: true,
+            targetChecked: false,
             targetStatus: 404,
             targetStatusText: 'Not Found',
             targetError: null,
@@ -235,6 +239,72 @@ describe('App', () => {
         api.exportBrokenLinks.mockRejectedValue(new Error("Error invoking remote method 'export:broken-links': Error: No links to broken URLs were found"));
         await act(async () => click('Export broken links'));
         expect(screen.getByText('Export failed: No links to broken URLs were found')).toBeTruthy();
+    });
+
+    it('offers the broken-link export for broken external links too', async () => {
+        render(<App />);
+        await startCrawl();
+        act(() => emitResults([makeResult({ url: 'https://example.com/', brokenExternalOutlinks: 1 })]));
+        click('Show live results');
+        expect(screen.getByRole('button', { name: 'Export broken links' })).toBeTruthy();
+    });
+
+    it('Links view lists anchor texts and external URLs, with the links behind each', async () => {
+        api.getAnchors.mockResolvedValue({
+            total: 2,
+            counts: { all: 2, empty: 0, generic: 1 },
+            rows: [
+                { anchor: 'Read more', kind: 'generic', links: 12, pages: 4, targets: 6 },
+                { anchor: 'Pricing', kind: '', links: 1, pages: 1, targets: 1 },
+            ],
+        });
+        const anchorLink: LinkRow = {
+            source: 'https://example.com/',
+            target: 'https://example.com/blog/1',
+            anchor: 'Read more',
+            element: 'a',
+            rel: '',
+            fragment: '',
+            jsOnly: false,
+            targetCrawled: false,
+            targetChecked: false,
+            targetStatus: null,
+            targetStatusText: '',
+            targetError: null,
+        };
+        api.getAnchorLinks.mockResolvedValue({ total: 1, rows: [anchorLink] });
+        api.getExternalLinks.mockResolvedValue({
+            total: 1,
+            counts: { all: 1, ok: 0, redirect: 0, broken: 1, blocked: 0, unchecked: 0 },
+            rows: [{ url: 'https://other.example/gone', checked: true, status: 404, statusText: 'Not Found', error: null, redirectUrl: null, responseTimeMs: 20, links: 2, pages: 1 }],
+        });
+        render(<App />);
+        await startCrawl();
+        act(() => {
+            emitResults(pages);
+            emitProgress({ status: 'finished', crawled: 3 });
+        });
+        click('View results');
+        await act(async () => click('Links'));
+        expect(api.getAnchors).toHaveBeenCalledWith({ filter: 'all', search: '', limit: 500 });
+        expect(screen.getByText('Non-descriptive')).toBeTruthy();
+        expect(screen.getByRole('option', { name: 'Non-descriptive (1)' })).toBeTruthy();
+
+        await act(async () => fireEvent.click(screen.getByText('Read more')));
+        expect(api.getAnchorLinks).toHaveBeenCalledWith('Read more', 500);
+        expect(screen.getByText('Not crawled')).toBeTruthy();
+
+        await act(async () => fireEvent.click(screen.getByRole('tab', { name: 'External links' })));
+        expect(screen.getByText('404 Not Found')).toBeTruthy();
+        api.getLinks.mockResolvedValue({ total: 1, rows: [{ ...anchorLink, target: 'https://other.example/gone', anchor: 'Old page' }] });
+        await act(async () => fireEvent.click(screen.getByText('https://other.example/gone')));
+        expect(api.getLinks).toHaveBeenCalledWith('https://other.example/gone', 'in', 500);
+        expect(screen.getByText('Old page')).toBeTruthy();
+
+        // A page in the link lists opens in the results table, selected.
+        await act(async () => click('https://example.com/'));
+        expect(screen.getByRole('button', { name: 'Links' })).toBeTruthy();
+        expect(screen.getByRole('tab', { name: 'Details' })).toBeTruthy();
     });
 
     it('Export CSV sends the visible rows to main', async () => {

@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { CheerioCrawler, Configuration, PlaywrightCrawler, RequestQueue, type CheerioRoot, type Request } from 'crawlee';
 import type { Page, Request as BrowserRequest } from 'playwright';
-import type { CrawlAnalysis, CrawlOptions, PageLink, PageResult, PostCrawlFields } from '@shared/types';
+import type { CrawlAnalysis, CrawlOptions, ExternalCheck, PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { analyseCrawl, minhashSignature, type CrawledPage } from './analysis';
 import { carbonRating, co2Milligrams } from './carbon';
+import { checkExternalLinks } from './external';
 import { contentText, cookieNames, detectBotProtection, documentBase, extractSeo, linkDetails, pageLinks, refreshRedirect, resolveUrl } from './extract';
 import { loadHtml } from './html';
 
@@ -13,6 +14,11 @@ const HTTP_ERROR_CODES = Array.from({ length: 200 }, (_, i) => 400 + i);
 
 /** `links`: the page's links, for the store; empty for a row without analysed content. */
 type OnPage = (result: PageResult, links: PageLink[]) => void;
+/**
+ * An external link target's check result, with how many of the crawl's external URLs are checked so far. Called
+ * once with `check` null when the checks start.
+ */
+type OnExternal = (check: ExternalCheck | null, checked: number, total: number) => void;
 
 /** What each crawler mode reads from its own response type. */
 interface PageResponse {
@@ -167,6 +173,7 @@ const NOT_ANALYSED: PostCrawlFields = {
     closestNearDuplicate: '',
     closestNearDuplicateSimilarity: null,
     nearDuplicates: null,
+    brokenExternalOutlinks: null,
 };
 
 const HTTP_VERSIONS: Record<string, string> = { 'http/1.0': '1.0', 'http/1.1': '1.1', h2: '2', '2.0': '2', h3: '3' };
@@ -220,28 +227,31 @@ export class SiteCrawler {
     private busy = false;
     /** Set by stop()/teardown(); covers the setup window before `this.crawler` exists. */
     private stopRequested = false;
+    /** Cancels the external link checks, while they run. */
+    private externalChecks: AbortController | null = null;
 
     get isRunning() {
         return this.busy;
     }
 
     /**
-     * Crawls, reporting each page through `onPage` as it's done. Resolves when the crawl ends (finished or stopped)
-     * with the post-crawl analysis of every reported page.
+     * Crawls, reporting each page through `onPage` as it's done, then (with `checkExternalLinks`, unless stopped)
+     * checks the external link targets, reporting each through `onExternal`. Resolves when that ends (finished or
+     * stopped) with the post-crawl analysis of every reported page.
      */
-    async run(options: CrawlOptions, onPage: OnPage): Promise<CrawlAnalysis> {
+    async run(options: CrawlOptions, onPage: OnPage, onExternal: OnExternal = () => {}): Promise<CrawlAnalysis> {
         if (this.busy) throw new Error('A crawl is already running');
         // Claimed before the first await; `this.crawler` is only set after setup, so checking it let a second run slip in.
         this.busy = true;
         this.stopRequested = false;
         try {
-            return await this.crawl(options, onPage);
+            return await this.crawl(options, onPage, onExternal);
         } finally {
             this.busy = false;
         }
     }
 
-    private async crawl(options: CrawlOptions, onPage: OnPage): Promise<CrawlAnalysis> {
+    private async crawl(options: CrawlOptions, onPage: OnPage, onExternal: OnExternal): Promise<CrawlAnalysis> {
         // Fresh in-memory storage per crawl so a previous crawl's queue doesn't mark URLs as already handled.
         const config = new Configuration({ persistStorage: false, purgeOnStart: true });
         const requestQueue = await RequestQueue.open(`crawl-${Date.now()}`, { config });
@@ -263,7 +273,7 @@ export class SiteCrawler {
             // Max pages caps the rows. Crawlee only counts the URLs it fetches, not the robots.txt-blocked ones listed too.
             if (reported.has(row.url) || reported.size >= options.maxPages) return;
             reported.add(row.url);
-            pages.push({ url: row.url, isHtml200: false, links: [], jsLinks: new Set(), signature: null, ...page });
+            pages.push({ url: row.url, isHtml200: false, links: [], externalLinks: [], jsLinks: new Set(), signature: null, ...page });
             onPage(row, details);
         };
         /**
@@ -410,6 +420,7 @@ export class SiteCrawler {
                 {
                     isHtml200: status === 200 && /html/i.test(response.contentType ?? ''),
                     links: links.internal,
+                    externalLinks: [...new Set(links.external)],
                     jsLinks: jsInternal,
                     // Only indexable pages are checked for near duplicates.
                     signature: seo.indexable ? minhashSignature(contentText($)) : null,
@@ -682,7 +693,32 @@ export class SiteCrawler {
             this.crawler = null;
             await requestQueue.drop().catch(() => {});
         }
-        return analyseCrawl(pages);
+        const broken = options.checkExternalLinks && !this.stopRequested ? await this.checkExternal(pages, options, onExternal) : null;
+        return analyseCrawl(pages, broken);
+    }
+
+    /** Checks every external link target once; resolves with the broken ones (those checked, if stopped). */
+    private async checkExternal(pages: CrawledPage[], options: CrawlOptions, onExternal: OnExternal): Promise<Set<string>> {
+        const urls = [...new Set(pages.flatMap((p) => p.externalLinks))];
+        const broken = new Set<string>();
+        const abort = new AbortController();
+        this.externalChecks = abort;
+        let checked = 0;
+        onExternal(null, 0, urls.length);
+        try {
+            await checkExternalLinks(urls, {
+                concurrency: options.concurrency,
+                userAgent: options.userAgent,
+                signal: abort.signal,
+                onCheck: (check) => {
+                    if (check.error !== null || (check.status ?? 0) >= 400) broken.add(check.url);
+                    onExternal(check, ++checked, urls.length);
+                },
+            });
+        } finally {
+            this.externalChecks = null;
+        }
+        return broken;
     }
 
     /** Graceful stop: in-flight requests finish, nothing new is started. */
@@ -690,12 +726,15 @@ export class SiteCrawler {
         if (!this.busy) return;
         this.stopRequested = true;
         this.crawler?.stop('Stopped by user');
+        // Checks in flight are cancelled too: each can take up to 15 s, and their pages are all crawled already.
+        this.externalChecks?.abort();
     }
 
     /** Immediate shutdown, used when the app quits. */
     async teardown() {
         if (!this.busy) return;
         this.stopRequested = true;
+        this.externalChecks?.abort();
         // stop() too, in case the crawler is still starting up and has no pool for teardown() to abort yet.
         this.crawler?.stop('App closing');
         await this.crawler?.teardown();
@@ -858,6 +897,8 @@ function errorResult(request: RequestLike, message: string): PageResult {
         uniqueExternalLinks: 0,
         uniqueJsOutlinks: 0,
         uniqueExternalJsOutlinks: 0,
+        emptyAnchorLinks: 0,
+        genericAnchorLinks: 0,
         imagesMissingAlt: 0,
         ...NOT_ANALYSED,
         error: message.split('\n')[0],

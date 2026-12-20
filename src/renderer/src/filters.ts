@@ -92,6 +92,8 @@ const MB = 1024 * 1024;
 /** Issue filters: the cards above the results table, the issue dropdown, and the dashboard's links into the table. */
 const ISSUES: Filter[] = [
     { id: 'errors', label: '4xx / 5xx / Failed', severity: 'error', test: isFailure },
+    // The pages linking to them: the broken external URLs themselves aren't rows. Filled in when the crawl ends.
+    { id: 'broken-external', label: 'Broken external links', severity: 'warning', test: (r) => (r.brokenExternalOutlinks ?? 0) > 0 },
     { id: 'redirects', label: 'Redirected', severity: 'notice', test: (r) => r.redirectUrl !== null },
     { id: 'noindex', label: 'Non-indexable', severity: 'warning', test: (r) => !r.indexable },
     { id: 'title-missing', label: 'Title missing', severity: 'error', test: (r) => isHtmlPage(r) && r.titleLength === 0 },
@@ -184,6 +186,8 @@ const ISSUES: Filter[] = [
         test: (r) => (r.uniqueInlinks ?? 0) > 0 && r.uniqueJsInlinks === r.uniqueInlinks,
     },
     { id: 'js-outlinks', label: 'Has JS-only links', severity: 'notice', card: false, test: (r) => r.uniqueJsOutlinks > 0 },
+    { id: 'anchor-empty', label: 'Links without anchor text', severity: 'warning', card: false, test: (r) => r.emptyAnchorLinks > 0 },
+    { id: 'anchor-generic', label: 'Non-descriptive anchors', severity: 'notice', card: false, test: (r) => r.genericAnchorLinks > 0 },
     { id: 'slow', label: 'Slow (> 1 s)', severity: 'warning', card: false, test: (r) => (r.responseTimeMs ?? 0) > 1000 },
     {
         id: 'uncompressed',

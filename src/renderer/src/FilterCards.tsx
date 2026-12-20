@@ -6,6 +6,7 @@ import {
     FileX,
     Heading1,
     Image,
+    Link2Off,
     MoveHorizontal,
     RefreshCw,
     TriangleAlert,
@@ -19,6 +20,7 @@ type Tone = 'info' | 'good' | 'bad' | 'warn' | 'violet' | 'neutral';
 const LOOK: Record<string, { icon: LucideIcon; tone: Tone }> = {
     all: { icon: FileText, tone: 'info' },
     errors: { icon: TriangleAlert, tone: 'bad' },
+    'broken-external': { icon: Link2Off, tone: 'bad' },
     redirects: { icon: RefreshCw, tone: 'neutral' },
     noindex: { icon: Ban, tone: 'bad' },
     'title-missing': { icon: CircleAlert, tone: 'warn' },

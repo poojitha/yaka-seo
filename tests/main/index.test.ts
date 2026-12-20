@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CrawlAnalysis, CrawlOptions, CrawlProgress, LinkList, PageLink, PageResult } from '@shared/types';
+import type { CrawlAnalysis, CrawlOptions, CrawlProgress, ExternalCheck, LinkList, PageLink, PageResult } from '@shared/types';
 import { makeResult } from '../fixtures';
 
 /** Stands in for Electron's userData, where crawl databases are written. */
@@ -57,7 +57,13 @@ vi.mock('electron', () => {
 
 const crawlerMock = vi.hoisted(() => ({
     isRunning: false,
-    run: vi.fn<(options: CrawlOptions, onPage: (r: PageResult, links: PageLink[]) => void) => Promise<CrawlAnalysis>>(),
+    run: vi.fn<
+        (
+            options: CrawlOptions,
+            onPage: (r: PageResult, links: PageLink[]) => void,
+            onExternal: (check: ExternalCheck | null, checked: number, total: number) => void,
+        ) => Promise<CrawlAnalysis>
+    >(),
     stop: vi.fn(),
     teardown: vi.fn(),
 }));
@@ -81,7 +87,7 @@ const invoke = (channel: string, ...args: unknown[]) => {
 };
 const progressEvents = () => electron.sent.filter((m) => m.channel === 'crawl:progress').map((m) => m.payload as CrawlProgress);
 const resultBatches = () => electron.sent.filter((m) => m.channel === 'crawl:results').map((m) => m.payload as PageResult[]);
-const options: CrawlOptions = { startUrl: 'https://example.com/', maxPages: 10, maxDepth: 2, concurrency: 2, renderJs: false, userAgent: '' };
+const options: CrawlOptions = { startUrl: 'https://example.com/', maxPages: 10, maxDepth: 2, concurrency: 2, renderJs: false, userAgent: '', checkExternalLinks: false };
 
 beforeAll(async () => {
     await import('../../src/main/index');
@@ -122,7 +128,7 @@ describe('main process IPC', () => {
         });
 
         await invoke('crawl:start', options);
-        expect(crawlerMock.run).toHaveBeenCalledWith(options, expect.any(Function));
+        expect(crawlerMock.run).toHaveBeenCalledWith(options, expect.any(Function), expect.any(Function));
         expect(progressEvents()).toEqual([{ status: 'running', crawled: 0 }]);
 
         onPage(makeResult({ url: 'https://example.com/1' }), []);
@@ -137,10 +143,10 @@ describe('main process IPC', () => {
         expect(resultBatches()).toHaveLength(1); // nothing new, nothing sent
 
         onPage(makeResult({ url: 'https://example.com/3' }), []);
-        const { inlinks, uniqueInlinks, uniqueJsInlinks, percentOfTotal, linkScore, closestNearDuplicate, closestNearDuplicateSimilarity, nearDuplicates } =
+        const { inlinks, uniqueInlinks, uniqueJsInlinks, percentOfTotal, linkScore, closestNearDuplicate, closestNearDuplicateSimilarity, nearDuplicates, brokenExternalOutlinks } =
             makeResult();
         const analysis: CrawlAnalysis = {
-            'https://example.com/1': { inlinks, uniqueInlinks, uniqueJsInlinks, percentOfTotal, linkScore, closestNearDuplicate, closestNearDuplicateSimilarity, nearDuplicates },
+            'https://example.com/1': { inlinks, uniqueInlinks, uniqueJsInlinks, percentOfTotal, linkScore, closestNearDuplicate, closestNearDuplicateSimilarity, nearDuplicates, brokenExternalOutlinks },
         };
         finish(analysis);
         await vi.runOnlyPendingTimersAsync();
@@ -259,6 +265,33 @@ describe('main process IPC', () => {
             expect(() => electron.handlers.get('crawl:links')!({ sender: {}, senderFrame: {} }, 'x', 'in', 1)).toThrow('unexpected sender');
         });
 
+        it('saves external link checks as they come, reports their progress, and answers anchor and external queries', async () => {
+            const external: PageLink = { ...link, target: 'https://other.example/x', internal: false, anchor: 'Click here' };
+            let onExternal!: (check: ExternalCheck | null, checked: number, total: number) => void;
+            let finish!: (analysis: CrawlAnalysis) => void;
+            crawlerMock.run.mockImplementation((_opts, onPage, cb) => {
+                onPage(makeResult({ url: 'https://example.com/' }), [link, external]);
+                onExternal = cb;
+                return new Promise<CrawlAnalysis>((r) => (finish = r));
+            });
+            await invoke('crawl:start', { ...options, checkExternalLinks: true });
+            await vi.advanceTimersByTimeAsync(250);
+            onExternal(null, 0, 1);
+            expect(progressEvents().at(-1)).toEqual({ status: 'running', crawled: 1, external: { checked: 0, total: 1 } });
+            onExternal({ url: external.target, status: 500, statusText: 'Internal Server Error', error: null, redirectUrl: null, responseTimeMs: 9 }, 1, 1);
+            await vi.advanceTimersByTimeAsync(250);
+            expect(progressEvents().at(-1)).toEqual({ status: 'running', crawled: 1, external: { checked: 1, total: 1 } });
+
+            const query = { filter: 'broken', search: '', limit: 10 };
+            expect(await invoke('crawl:external-links', query)).toMatchObject({ total: 1, rows: [{ url: external.target, status: 500, links: 1 }] });
+            expect(await invoke('crawl:anchors', { ...query, filter: 'generic' })).toMatchObject({ total: 1, rows: [{ anchor: 'Click here', kind: 'generic' }] });
+            expect(await invoke('crawl:anchor-links', 'Click here', 10)).toMatchObject({ total: 1, rows: [{ target: external.target, targetChecked: true, targetStatus: 500 }] });
+            expect(() => invoke('crawl:external-links', { ...query, filter: 'nope' })).toThrow('filter');
+            expect(() => invoke('crawl:anchor-links', null, 10)).toThrow('anchor');
+            finish({});
+            await vi.runOnlyPendingTimersAsync();
+        });
+
         it('export:broken-links writes each broken link with its source page', async () => {
             await crawl();
             vi.useRealTimers();
@@ -266,8 +299,8 @@ describe('main process IPC', () => {
             electron.showSaveDialog.mockResolvedValue({ canceled: false, filePath });
             await expect(invoke('export:broken-links')).resolves.toBe(filePath);
             const [header, row] = (await readFile(filePath, 'utf8')).slice(1).split('\r\n');
-            expect(header).toBe('brokenUrl,status,statusText,error,source,anchor,rel,jsOnly');
-            expect(row).toBe('https://example.com/gone,404,OK,,https://example.com/,Gone,,false');
+            expect(header).toBe('brokenUrl,type,status,statusText,error,source,anchor,rel,jsOnly');
+            expect(row).toBe('https://example.com/gone,Internal,404,OK,,https://example.com/,Gone,,false');
         });
 
         it('export:broken-links says so when nothing links to a broken URL', async () => {

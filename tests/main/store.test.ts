@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CrawlOptions, PageLink } from '@shared/types';
+import type { CrawlOptions, ExternalCheck, PageLink } from '@shared/types';
 import { CrawlStore, KEEP_CRAWLS } from '../../src/main/store';
 import { makeResult } from '../fixtures';
 
 const U = (path: string) => `https://example.com${path}`;
-const options: CrawlOptions = { startUrl: U('/'), maxPages: 10, maxDepth: 2, concurrency: 2, renderJs: false, userAgent: '' };
+const options: CrawlOptions = { startUrl: U('/'), maxPages: 10, maxDepth: 2, concurrency: 2, renderJs: false, userAgent: '', checkExternalLinks: false };
 const link = (target: string, extra: Partial<PageLink> = {}): PageLink => ({
     target,
     internal: true,
@@ -65,6 +65,7 @@ describe('CrawlStore', () => {
             fragment: 'top',
             jsOnly: false,
             targetCrawled: true,
+            targetChecked: false,
             targetStatus: 404,
             targetStatusText: 'Not Found',
             targetError: null,
@@ -106,6 +107,88 @@ describe('CrawlStore', () => {
         expect(broken[3].error).toBe('ECONNRESET');
     });
 
+    it('lists anchor texts by use, with their kind, a filter and a search', () => {
+        store.addPages([
+            page('/', [link(U('/a'), { anchor: 'Read more' }), link(U('/b'), { anchor: 'Read more' }), link(U('/a'), { anchor: '' }), link(U('/a'), { anchor: 'Pricing plans' })]),
+            page('/a', [link(U('/b'), { anchor: 'Read more' })]),
+        ]);
+        const all = store.anchors({ filter: 'all', search: '', limit: 10 });
+        expect(all.counts).toEqual({ all: 3, empty: 1, generic: 1 });
+        expect(all.rows).toEqual([
+            { anchor: 'Read more', kind: 'generic', links: 3, pages: 2, targets: 2 },
+            { anchor: '', kind: 'empty', links: 1, pages: 1, targets: 1 },
+            { anchor: 'Pricing plans', kind: '', links: 1, pages: 1, targets: 1 },
+        ]);
+        expect(store.anchors({ filter: 'generic', search: '', limit: 10 }).rows.map((r) => r.anchor)).toEqual(['Read more']);
+        const searched = store.anchors({ filter: 'all', search: 'PLAN', limit: 10 });
+        expect(searched).toMatchObject({ total: 1, counts: { all: 1, empty: 0, generic: 0 }, rows: [{ anchor: 'Pricing plans' }] });
+        expect(store.anchors({ filter: 'all', search: '', limit: 1 })).toMatchObject({ total: 3, rows: [{ anchor: 'Read more' }] });
+
+        const { total, rows } = store.anchorLinks('Read more', 2);
+        expect(total).toBe(3);
+        expect(rows.map((r) => [r.source, r.target])).toEqual([
+            [U('/'), U('/a')],
+            [U('/'), U('/b')],
+        ]);
+        expect(store.anchorLinks('Never used', 10)).toEqual({ total: 0, rows: [] });
+    });
+
+    it('lists external URLs with their check results, and adds the broken ones to the broken links', () => {
+        const ext = (path: string) => `https://other.example${path}`;
+        const out = (path: string, extra: Partial<PageLink> = {}) => link(ext(path), { internal: false, ...extra });
+        store.addPages([
+            page('/', [out('/ok'), out('/gone', { anchor: 'Old' }), out('/moved'), out('/down'), out('/private'), out('/later'), out('/ok'), link(U('/404'))]),
+            page('/b', [out('/ok')]),
+            page('/404', [], { status: 404 }),
+        ]);
+        const check = (path: string, extra: Partial<ExternalCheck>): ExternalCheck => ({
+            url: ext(path),
+            status: 200,
+            statusText: 'OK',
+            error: null,
+            redirectUrl: null,
+            responseTimeMs: 50,
+            ...extra,
+        });
+        store.addExternalChecks([
+            check('/ok', {}),
+            check('/gone', { status: 410, statusText: 'Gone' }),
+            check('/moved', { status: 301, statusText: 'Moved Permanently', redirectUrl: ext('/new') }),
+            check('/down', { status: null, statusText: '', error: 'getaddrinfo ENOTFOUND' }),
+            check('/private', { status: null, statusText: 'Blocked by robots.txt', responseTimeMs: null }),
+        ]);
+
+        const all = store.externalLinks({ filter: 'all', search: '', limit: 10 });
+        expect(all.counts).toEqual({ all: 6, ok: 1, redirect: 1, broken: 2, blocked: 1, unchecked: 1 });
+        expect(all.rows[0]).toEqual({
+            url: ext('/ok'),
+            checked: true,
+            status: 200,
+            statusText: 'OK',
+            error: null,
+            redirectUrl: null,
+            responseTimeMs: 50,
+            links: 3,
+            pages: 2,
+        });
+        expect(store.externalLinks({ filter: 'broken', search: '', limit: 10 }).rows.map((r) => r.url)).toEqual([ext('/down'), ext('/gone')]);
+        expect(store.externalLinks({ filter: 'unchecked', search: 'LATER', limit: 10 }).rows).toEqual([
+            expect.objectContaining({ url: ext('/later'), checked: false, status: null }),
+        ]);
+        expect(store.externalLinks({ filter: 'redirect', search: '', limit: 10 }).rows[0].redirectUrl).toBe(ext('/new'));
+
+        // The outlinks list shows what each external target answered.
+        const outlinks = store.links(U('/'), 'out', 10).rows;
+        expect(outlinks[1]).toMatchObject({ targetCrawled: false, targetChecked: true, targetStatus: 410, targetStatusText: 'Gone' });
+        expect(outlinks[5]).toMatchObject({ targetChecked: false, targetStatus: null });
+
+        expect(store.brokenLinks().map((b) => [b.type, b.brokenUrl, b.status, b.error])).toEqual([
+            ['Internal', U('/404'), 404, null],
+            ['External', ext('/down'), null, 'getaddrinfo ENOTFOUND'],
+            ['External', ext('/gone'), 410, null],
+        ]);
+    });
+
     it('stores a repeated URL and anchor text once', () => {
         store.addPages([page('/', [link(U('/a'))]), page('/a', [link(U('/'))]), page('/b', [link(U('/')), link(U('/a'))])]);
         expect(query('SELECT (SELECT count(*) FROM urls) AS urls, (SELECT count(*) FROM anchors) AS anchors, (SELECT count(*) FROM links) AS links')).toEqual([
@@ -125,6 +208,7 @@ describe('CrawlStore', () => {
             closestNearDuplicate: U('/"quoted"'),
             closestNearDuplicateSimilarity: 95.5,
             nearDuplicates: null,
+            brokenExternalOutlinks: 2,
         };
         expect(query('SELECT status FROM crawl')).toEqual([{ status: 'running' }]);
         store.applyAnalysis({ [U('/')]: fields });

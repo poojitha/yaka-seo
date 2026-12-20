@@ -526,10 +526,36 @@ export const CASES: Case[] = [
         name: 'External links',
         respond: (req, res, origin) => {
             const other = origin.replace('127.0.0.1', 'localhost');
-            return page({ name: 'External links', body: `<p>${link('https://example.org/', 'Example')} ${link(`${other}/status/ok`, 'Same server, other hostname')} ${link('mailto:a@example.org', 'Mail')}</p>` })(req, res, origin);
+            const body = `<p>${link(`${other}/status/ok`, 'Same server, other hostname')} ${link(`${other}/status/ok?again`, 'Same page, other URL')} ${link('mailto:a@example.org', 'Mail')}</p>`;
+            return page({ name: 'External links', body })(req, res, origin);
         },
-        fields: { uniqueExternalLinks: 2 },
-        note: 'Other hostnames (localhost vs 127.0.0.1, www vs bare) are out of scope.',
+        fields: { uniqueExternalLinks: 2, brokenExternalOutlinks: 0 },
+        note: 'Other hostnames (localhost vs 127.0.0.1, www vs bare) are out of scope, but checked after the crawl.',
+    },
+    {
+        section: 'links',
+        path: '/links/broken-external',
+        name: 'Broken external links',
+        respond: (req, res, origin) => {
+            const other = origin.replace('127.0.0.1', 'localhost');
+            const body = `<p>${link(`${other}/status/not-found`, 'External 404')} ${link('http://nowhere.invalid/', 'Domain that does not resolve')} ${link(`${other}/status/ok`, 'External 200')}</p>`;
+            return page({ name: 'Broken external links', body })(req, res, origin);
+        },
+        filters: ['broken-external'],
+        fields: { brokenExternalOutlinks: 2 },
+        note: 'External links are requested once after the crawl; a 4xx/5xx or a failure is broken.',
+    },
+    {
+        section: 'links',
+        path: '/links/anchor-text',
+        name: 'Anchor text problems',
+        respond: page({
+            name: 'Anchor text problems',
+            body: `<p>${link('/status/ok', 'Click here')} <a href="/status/ok"> </a> <a href="/status/ok"><img src="/files/photo.png"></a> ${link('/status/ok', 'A healthy page')}</p>`,
+        }),
+        filters: ['anchor-empty', 'anchor-generic', 'img-alt'],
+        fields: { emptyAnchorLinks: 2, genericAnchorLinks: 1 },
+        note: 'An image link without alt text has no anchor text (and its image no alt).',
     },
     {
         section: 'links',

@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CircleCheck, CircleStop, CircleX, Download, LayoutDashboard, Link2, Link2Off, LoaderCircle, Plus, Search, Square, Table2 } from 'lucide-react';
+import { CircleCheck, CircleStop, CircleX, Download, LayoutDashboard, Link2, Link2Off, LoaderCircle, Network, Plus, Search, Square, Table2, type LucideIcon } from 'lucide-react';
 import type { CrawlOptions, CrawlProgress, PageResult } from '@shared/types';
 import { FILTERS, filterContext } from './filters';
 import { ipcMessage } from './ipc';
 import { Dashboard } from './Dashboard';
 import { DetailsPanel } from './DetailsPanel';
 import { FilterCards } from './FilterCards';
+import { LinksView } from './LinksView';
 import { ResultsTable } from './ResultsTable';
 import { CrawlingScreen } from './CrawlingScreen';
 import { StartScreen } from './StartScreen';
@@ -29,12 +30,28 @@ const STATUS_LOOK = {
     error: { icon: CircleX, className: 'text-bad' },
 } as const;
 
+type View = 'table' | 'dashboard' | 'links';
+/** The results screen's views; the toolbar has a button for each one not showing. */
+const VIEWS: { id: View; label: string; icon: LucideIcon }[] = [
+    { id: 'table', label: 'Results', icon: Table2 },
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'links', label: 'Links', icon: Network },
+];
+
 export function App() {
     // Kept here (not in StartScreen) so "New crawl" reopens the setup screen with the last settings.
-    const [options, setOptions] = useState<CrawlOptions>({ startUrl: 'https://', maxPages: 500, maxDepth: 10, concurrency: 10, renderJs: true, userAgent: '' });
+    const [options, setOptions] = useState<CrawlOptions>({
+        startUrl: 'https://',
+        maxPages: 500,
+        maxDepth: 10,
+        concurrency: 10,
+        renderJs: true,
+        userAgent: '',
+        checkExternalLinks: true,
+    });
     const [screen, setScreen] = useState<'setup' | 'crawling' | 'results'>('setup');
-    /** Results screen: the URL table, or the summary dashboard. */
-    const [view, setView] = useState<'table' | 'dashboard'>('table');
+    /** Results screen: the URL table, the summary dashboard, or anchor texts and external links. */
+    const [view, setView] = useState<View>('table');
 
     const [results, setResults] = useState<PageResult[]>([]);
     const [progress, setProgress] = useState<CrawlProgress>({ status: 'idle', crawled: 0 });
@@ -175,24 +192,31 @@ export function App() {
                         New crawl
                     </button>
                 )}
-                {view === 'table' ? (
-                    <button type="button" className="btn-tone tone-violet" onClick={() => setView('dashboard')}>
-                        <LayoutDashboard size={18} aria-hidden />
-                        Dashboard
+                {VIEWS.filter((v) => v.id !== view).map(({ id, label, icon: Icon }) => (
+                    <button key={id} type="button" className="btn-tone tone-violet" onClick={() => setView(id)}>
+                        <Icon size={18} aria-hidden />
+                        {label}
                     </button>
-                ) : (
-                    <button type="button" className="btn-tone tone-violet" onClick={() => setView('table')}>
-                        <Table2 size={18} aria-hidden />
-                        Results
-                    </button>
-                )}
+                ))}
                 <button type="button" className="btn-tone tone-info" onClick={exportCsv} disabled={visible.length === 0}>
                     <Download size={18} aria-hidden />
                     Export CSV
                 </button>
             </div>
 
-            {view === 'dashboard' ? (
+            {view === 'links' ? (
+                <LinksView
+                    progress={progress}
+                    onSelectUrl={(url) => {
+                        const row = ctx.byUrl.get(url);
+                        if (!row) return;
+                        setSelected(row);
+                        setFilterId('all');
+                        setSearch('');
+                        setView('table');
+                    }}
+                />
+            ) : view === 'dashboard' ? (
                 <Dashboard
                     rows={results}
                     renderJs={options.renderJs}
@@ -221,7 +245,7 @@ export function App() {
                                     </option>
                                 ))}
                             </select>
-                            {counts.errors > 0 && (
+                            {(counts.errors > 0 || counts['broken-external'] > 0) && (
                                 <button
                                     type="button"
                                     className="flex h-9 items-center gap-2 rounded-[var(--radius)] border border-line bg-surface-2 px-3 hover:text-info"
@@ -263,6 +287,14 @@ export function App() {
                 <span className={`font-semibold ${statusClass.replace('animate-spin', '')}`}>{progress.status.toUpperCase()}</span>
                 <span className="h-5 border-l border-line" />
                 <span className="text-fg">{results.length} URLs crawled</span>
+                {progress.external && running && (
+                    <>
+                        <span className="h-5 border-l border-line" />
+                        <span className="text-fg">
+                            Checking external links: {progress.external.checked} / {progress.external.total}
+                        </span>
+                    </>
+                )}
                 <span className="h-5 border-l border-line" />
                 <span className="truncate">{options.startUrl}</span>
                 {progress.message && <span className="error text-bad">{progress.message}</span>}

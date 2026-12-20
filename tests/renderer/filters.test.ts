@@ -140,4 +140,13 @@ describe('FILTERS', () => {
         ];
         expect(matching('canonical-broken', rows)).toEqual(['https://example.com/a']);
     });
+
+    it('flags pages with broken external links once they are checked, and anchor text problems', () => {
+        expect(matches('broken-external', { brokenExternalOutlinks: 2 })).toBe(true);
+        expect(matches('broken-external', { brokenExternalOutlinks: 0 })).toBe(false);
+        expect(matches('broken-external', { brokenExternalOutlinks: null })).toBe(false);
+        expect(matches('anchor-empty', { emptyAnchorLinks: 1 })).toBe(true);
+        expect(matches('anchor-generic', { genericAnchorLinks: 3 })).toBe(true);
+        expect(matches('anchor-generic', {})).toBe(false);
+    });
 });

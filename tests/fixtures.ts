@@ -65,6 +65,8 @@ export function makeResult(overrides: Partial<PageResult> = {}): PageResult {
         uniqueExternalLinks: 1,
         uniqueJsOutlinks: 0,
         uniqueExternalJsOutlinks: 0,
+        emptyAnchorLinks: 0,
+        genericAnchorLinks: 0,
         imagesMissingAlt: 0,
         inlinks: 5,
         uniqueInlinks: 4,
@@ -74,6 +76,7 @@ export function makeResult(overrides: Partial<PageResult> = {}): PageResult {
         closestNearDuplicate: '',
         closestNearDuplicateSimilarity: null,
         nearDuplicates: 0,
+        brokenExternalOutlinks: 0,
         error: null,
         ...overrides,
     };
