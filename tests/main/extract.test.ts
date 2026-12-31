@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorKind, detectBotProtection, extractSeo, googleXRobotsTag, linkDetails, pageLinks, refreshRedirect } from '../../src/main/extract';
+import { anchorKind, detectBotProtection, discoveredUrls, extractSeo, googleXRobotsTag, linkDetails, pageLinks, refreshRedirect } from '../../src/main/extract';
 import { loadHtml } from './test-utils';
 
 const PAGE = 'https://example.com/blog/post';
@@ -429,5 +429,69 @@ describe('anchorKind', () => {
     it('counts a page\'s empty and generic anchors', () => {
         const $ = loadHtml('<body><a href="/a">Click here</a><a href="/b"></a><a href="/c"><img src="x.png"></a><a href="/d"><img src="x.png" alt="Logo"></a><a href="mailto:x@y.z"></a></body>');
         expect(extractSeo($, 'https://example.com/', 200, {})).toMatchObject({ genericAnchorLinks: 1, emptyAnchorLinks: 2 });
+    });
+});
+
+describe('discoveredUrls', () => {
+    const discover = (html: string, headers: Record<string, string> = {}) => discoveredUrls(loadHtml(html), PAGE, headers);
+
+    it('names each kind of <link> in <head>, resolving against <base href>', () => {
+        const found = discover(`<html><head>
+            <base href="https://example.com/base/">
+            <link rel="canonical" href="canon">
+            <link rel="alternate" hreflang="de" href="https://example.com/de/">
+            <link rel="amphtml" href="amp">
+            <link rel="alternate" media="only screen and (max-width: 640px)" href="https://m.example.com/">
+            <link rel="next" href="2"><link rel="prev" href="0"><link rel="previous" href="00">
+            <link rel="alternate" type="application/rss+xml" href="feed#top">
+            <link rel="author" href="/about">
+        </head><body></body></html>`);
+        expect(found).toEqual([
+            { url: 'https://example.com/base/canon', via: 'Canonical' },
+            { url: 'https://example.com/de/', via: 'Hreflang' },
+            { url: 'https://example.com/base/amp', via: 'AMP' },
+            { url: 'https://m.example.com/', via: 'Mobile alternate' },
+            { url: 'https://example.com/base/2', via: 'Pagination' },
+            { url: 'https://example.com/base/0', via: 'Pagination' },
+            { url: 'https://example.com/base/00', via: 'Pagination' },
+            { url: 'https://example.com/base/feed', via: 'Link element' },
+            { url: 'https://example.com/about', via: 'Link element' },
+        ]);
+    });
+
+    it('skips resources, aliases, a second canonical, non-http URLs and <link>s outside <head>', () => {
+        const found = discover(`<html><head>
+            <link rel="canonical" href="/first"><link rel="canonical" href="/second">
+            <link rel="shortlink" href="/?p=1"><link rel="search" type="application/opensearchdescription+xml" href="/os.xml">
+            <link rel="alternate stylesheet" href="/alt.css">
+            <link rel="stylesheet" href="/s.css"><link rel="shortcut icon" href="/f.ico"><link rel="preload" href="/f.woff2" as="font">
+            <link rel="preconnect" href="https://cdn.example.com"><link rel="manifest" href="/app.webmanifest">
+            <link rel="alternate" href="android-app://com.example/https/example.com/">
+            <div></div><link rel="canonical" href="/in-body">
+        </head><body></body></html>`);
+        expect(found).toEqual([{ url: 'https://example.com/first', via: 'Canonical' }]);
+    });
+
+    it('reads the Link header, resolving against the page, not <base href>', () => {
+        const found = discover('<html><head><base href="https://other.example/"></head></html>', {
+            link: '<canon>; rel="canonical", </de>; rel="alternate"; hreflang="de", </m>; rel=alternate; media="handheld", </2>; rel=next, </app.js>; rel=preload; as=script',
+        });
+        expect(found).toEqual([
+            { url: 'https://example.com/blog/canon', via: 'Canonical' },
+            { url: 'https://example.com/de', via: 'Hreflang' },
+            { url: 'https://example.com/m', via: 'Mobile alternate' },
+            { url: 'https://example.com/2', via: 'Pagination' },
+        ]);
+    });
+
+    it('finds image map areas and iframes anywhere in the page', () => {
+        const found = discover(`<body>
+            <map name="m"><area shape="rect" coords="0,0,9,9" href="/area"><area shape="default" href="mailto:a@example.com"></map>
+            <iframe src="/frame"></iframe><iframe src="about:blank"></iframe><iframe></iframe>
+        </body>`);
+        expect(found).toEqual([
+            { url: 'https://example.com/area', via: 'Image map' },
+            { url: 'https://example.com/frame', via: 'Iframe' },
+        ]);
     });
 });

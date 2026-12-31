@@ -4,10 +4,11 @@ Planned work for Yaka|SEO, roughly in priority order. Link checks (inlinks/outli
 
 The local test site in `../yaka-seo-website/` has a test page for most items below. After a change, crawl it and run `npm run compare -- crawl.csv` there to check the result (see its README).
 
-1. **Find more URLs** (most of the 113 URLs the 12 Dec 2026 test-site crawl missed; the rest are past the default depth of 10):
-   - follow URLs from canonicals (HTML and `Link` header), hreflang (HTML, header and sitemap), `amphtml`, mobile alternates, rel next/prev (HTML and header), other `<link>` elements in `<head>`, `<area>` and `<iframe>`, and XML sitemaps;
-   - crawl resources as rows (images, CSS, JS, fonts, JSON from fetch/XHR in JS mode), so broken images, CSS and JS show up with the pages that use them;
-   - remember how each URL was found (link, canonical, sitemap, resource…) and show it as a column.
+1. **Find more URLs.** Canonicals, hreflang, `amphtml`, mobile alternates, rel next/prev (HTML and `Link` header), feed and author `<link>`s, `<area>` and `<iframe>` are followed, and the *Found via* column shows how each URL was found. The 31 Dec 2026 JS-mode test-site crawl found 1070 of 1135 URLs (65 missing). Still to do:
+   - crawl resources as rows (images, CSS, JS, fonts, JSON from fetch/XHR in JS mode), so broken images, CSS and JS show up with the pages that use them (20 of the missing URLs, 4 of them CSS/JS robots.txt disallows, which should be listed as blocked);
+   - XML sitemaps as a URL source (9 missing URLs are only in a sitemap; see item 3);
+   - the other 36 are past the default depth of 10 or in crawl traps (item 6);
+   - scope by host *and port/protocol*? Today `localhost:8080` and `https://localhost:3000` count as the same site as `http://localhost:3000` (same hostname), so the test site's port-80/8080/https canonicals become error rows.
 2. **Checks from data we already fetch:**
    - URLs: non-ASCII characters, underscores, uppercase, query parameters, over 115 characters, repetitive path segments, broken `#fragment` bookmarks.
    - Headings: H2 missing / multiple / duplicate / long, and non-sequential headings (an H3 with no H2 before it).

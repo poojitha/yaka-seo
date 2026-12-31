@@ -33,6 +33,8 @@ export interface PageResult {
     /** Names of the cookies set by `Set-Cookie` response headers, comma-separated. */
     cookies: string;
     depth: number;
+    /** How the crawler first found this URL; '' only for a row whose discovery wasn't recorded. */
+    foundVia: FoundVia | '';
     /** Directories in the path: '/' and '/page' are 0, '/blog/post' is 1, '/blog/post/' is 2. */
     folderDepth: number;
     responseTimeMs: number | null;
@@ -145,6 +147,25 @@ export interface PageResult {
 
     error: string | null;
 }
+
+/**
+ * Where the crawler first found a URL: the start URL, an `<a href>`, a redirect (HTTP, Refresh header, meta refresh
+ * or JavaScript), or a URL the page points crawlers at in another way: a canonical, hreflang, rel next/prev
+ * (pagination), amphtml or mobile alternate (in `<head>` or the HTTP `Link` header), another `<link>` in `<head>`,
+ * an image map `<area>` or an `<iframe>`.
+ */
+export type FoundVia =
+    | 'Start URL'
+    | 'Link'
+    | 'Redirect'
+    | 'Canonical'
+    | 'Hreflang'
+    | 'Pagination'
+    | 'AMP'
+    | 'Mobile alternate'
+    | 'Link element'
+    | 'Image map'
+    | 'Iframe';
 
 /** The fields filled in after the crawl, once the whole link graph and all page texts are known. */
 export type PostCrawlFields = Pick<

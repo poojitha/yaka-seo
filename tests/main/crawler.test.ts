@@ -45,6 +45,9 @@ import { CrawlStore } from '../../src/main/store';
  * Rendering: /delayed (a timer and a fetch add content and links after load), /delayed-redirect (location change
  * after 1 s), /iframe (its frame's content isn't the page's), /robots-script (a script robots.txt blocks would add an
  * H1), /noindex-removed (JavaScript removes a served noindex), /xhtml-bad (XHTML that isn't well-formed XML).
+ * Discovery: /discovery points at /found/... pages through everything but plain links (canonical, hreflang, pagination,
+ * amphtml, mobile alternate, a feed, the Link header, an image map and an iframe), alongside resources that are not
+ * followed (stylesheet, icon, preload).
  */
 const html = (body: string, head = '') => `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
 const links = (...paths: string[]) => paths.map((p) => `<a href="${p}">${p}</a>`).join('\n');
@@ -271,6 +274,31 @@ const routes: Record<string, Route> = {
         res.end('<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Bad XHTML</title></head><body><p>Unclosed<br></body></html>');
     },
 
+    '/discovery': page(
+        `<a href="/found/de">Deutsch</a>
+         <map name="m"><area shape="rect" coords="0,0,1,1" href="/found/area"></map>
+         <iframe src="/found/frame"></iframe>`,
+        `<title>Discovery</title>
+         <link rel="canonical" href="/found/canonical">
+         <link rel="alternate" hreflang="de" href="/found/de">
+         <link rel="alternate" hreflang="fr" href="https://example.org/fr">
+         <link rel="amphtml" href="/found/amp">
+         <link rel="alternate" media="only screen and (max-width: 640px)" href="/found/mobile">
+         <link rel="next" href="/found/page-2">
+         <link rel="alternate" type="application/rss+xml" href="/found/feed">
+         <link rel="stylesheet" href="/found/style.css">
+         <link rel="shortcut icon" href="/found/icon.png">`,
+        200,
+        { link: '</found/prev>; rel="prev", </found/es>; rel="alternate"; hreflang="es", </found/preload.js>; rel=preload; as=script' },
+    ),
+    ...Object.fromEntries(
+        ['canonical', 'de', 'es', 'amp', 'mobile', 'page-2', 'prev', 'feed', 'area', 'frame-target'].map((name) => [`/found/${name}`, page(`<p>${name}</p>`, `<title>${name}</title>`)]),
+    ),
+    '/found/frame': (_req, res) => {
+        res.writeHead(301, { location: '/found/frame-target' });
+        res.end();
+    },
+
     // Response-level fields: headers the crawler reports, and a fixed body for size and hash.
     '/docs/guide/page': (_req, res) => {
         res.writeHead(200, {
@@ -388,6 +416,31 @@ describe('SiteCrawler (fast HTML mode)', () => {
         const { rows, paths } = await crawl('/');
         expect(paths).toEqual(['/', '/a', '/a/deep', '/a/deep/deeper', '/b', '/broken', '/c', '/missing', '/private/secret', '/redirect', '/xrobots']);
         expect(rows).toHaveLength(paths.length);
+    });
+
+    it('follows canonicals, hreflang, pagination, other <link>s, the Link header, image maps and iframes, and says how each URL was found', async () => {
+        const { byPath, paths } = await crawl('/discovery');
+        const via = Object.fromEntries(paths.map((p) => [p, byPath.get(p)!.foundVia]));
+        expect(via).toEqual({
+            '/discovery': 'Start URL',
+            // Linked as well as an hreflang alternate: the link counts.
+            '/found/de': 'Link',
+            '/found/canonical': 'Canonical',
+            '/found/es': 'Hreflang',
+            '/found/amp': 'AMP',
+            '/found/mobile': 'Mobile alternate',
+            '/found/page-2': 'Pagination',
+            '/found/prev': 'Pagination',
+            '/found/feed': 'Link element',
+            '/found/area': 'Image map',
+            '/found/frame': 'Iframe',
+            '/found/frame-target': 'Redirect',
+        });
+        expect(byPath.get('/found/canonical')!.depth).toBe(1);
+        // Resources aren't followed, and an hreflang on another host is out of scope.
+        expect(requested).not.toContain('/found/style.css');
+        expect(requested).not.toContain('/found/icon.png');
+        expect(requested).not.toContain('/found/preload.js');
     });
 
     it('extracts SEO fields, status, content type, depth and timing for a page', async () => {
@@ -784,6 +837,15 @@ describe('SiteCrawler (fast HTML mode)', () => {
 });
 
 describe('SiteCrawler (Render JavaScript mode)', () => {
+    it('follows the same non-link URLs in browser mode', async () => {
+        const { byPath } = await crawl('/discovery', { renderJs: true });
+        expect(byPath.get('/found/canonical')?.foundVia).toBe('Canonical');
+        expect(byPath.get('/found/prev')?.foundVia).toBe('Pagination');
+        expect(byPath.get('/found/frame')?.foundVia).toBe('Iframe');
+        expect(byPath.get('/found/frame-target')?.foundVia).toBe('Redirect');
+        expect(byPath.has('/found/style.css')).toBe(false);
+    });
+
     it('sees content and links that only exist after JavaScript runs', async () => {
         const { byPath, paths } = await crawl('/spa', { renderJs: true, concurrency: 2 });
         expect(byPath.get('/spa')).toMatchObject({ status: 200, title: 'Rendered title', h1: 'Hello', h1Count: 1 });

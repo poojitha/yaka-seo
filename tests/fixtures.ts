@@ -14,6 +14,7 @@ export function makeResult(overrides: Partial<PageResult> = {}): PageResult {
         lastModified: '',
         cookies: '',
         depth: 0,
+        foundVia: 'Start URL',
         folderDepth: 0,
         responseTimeMs: 120,
         crawlTimestamp: '2026-01-01T00:00:00.000Z',

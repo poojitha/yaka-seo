@@ -57,6 +57,7 @@ const COLUMNS: Column[] = [
     { key: 'nearDuplicates', label: 'Near dups', width: 80 },
     { key: 'closestNearDuplicateSimilarity', label: 'Dup %', width: 65 },
     { key: 'depth', label: 'Depth', width: 60 },
+    { key: 'foundVia', label: 'Found via', width: 110 },
     { key: 'folderDepth', label: 'Folders', width: 65 },
     { key: 'responseTimeMs', label: 'Time (ms)', width: 80 },
     { key: 'sizeBytes', label: 'Size (B)', width: 80 },

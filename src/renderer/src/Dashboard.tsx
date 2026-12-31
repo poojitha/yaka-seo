@@ -165,6 +165,7 @@ const WIDGET_GROUPS = [
             { id: 'redirects', label: 'Redirect health' },
             { id: 'canonicals', label: 'Canonical health' },
             { id: 'depth', label: 'Crawl depth' },
+            { id: 'found-via', label: 'How URLs were found' },
             { id: 'content-types', label: 'Content types' },
         ],
     },
@@ -417,6 +418,7 @@ function useStats(rows: PageResult[]) {
             avgCo2: mean(html.map((r) => r.co2Mg).filter((c): c is number => c !== null)),
             carbon: CARBON_RATINGS.map((rating) => ({ label: rating, value: rated.filter((r) => r.carbonRating === rating).length })),
             ratedCount: rated.length,
+            foundVia: tally(rows.map((r) => r.foundVia || '(unknown)'), 8),
             contentTypes: tally(rows.filter((r) => r.error === null).map((r) => (r.contentType ?? '').split(';')[0].trim().toLowerCase() || '(none)')),
             freshness,
             checks,
@@ -543,6 +545,7 @@ export function Dashboard({ rows, renderJs, onOpen }: Props) {
                             s.htmlCount ? <BarList bars={s.canonicals} total={s.htmlCount} onOpen={onOpen} /> : <Empty>No HTML pages.</Empty>,
                         )}
                         {panel('depth', 'Clicks from the start URL', <ColumnChart bars={s.depths} unit="URLs" axisLabel="Depth" />)}
+                        {panel('found-via', 'How the crawler first found each URL', <BarList bars={s.foundVia} total={s.total} />)}
                         {panel('content-types', 'Responses by Content-Type', <BarList bars={s.contentTypes} total={s.contentTypes.reduce((a, b) => a + b.value, 0)} />)}
                     </div>
                 </>

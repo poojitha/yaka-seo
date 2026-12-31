@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { STATUS_CODES } from 'node:http';
 import { CheerioCrawler, Configuration, PlaywrightCrawler, RequestQueue, type CheerioRoot, type Request } from 'crawlee';
 import type { Page, Request as BrowserRequest } from 'playwright';
-import type { CrawlAnalysis, CrawlOptions, ExternalCheck, PageLink, PageResult, PostCrawlFields } from '@shared/types';
+import type { CrawlAnalysis, CrawlOptions, ExternalCheck, FoundVia, PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { analyseCrawl, minhashSignature, type CrawledPage } from './analysis';
 import { carbonRating, co2Milligrams } from './carbon';
 import { checkExternalLinks } from './external';
-import { contentText, cookieNames, detectBotProtection, documentBase, extractSeo, linkDetails, pageLinks, refreshRedirect, resolveUrl } from './extract';
+import { contentText, cookieNames, detectBotProtection, discoveredUrls, documentBase, extractSeo, linkDetails, pageLinks, refreshRedirect, resolveUrl } from './extract';
 import { loadHtml } from './html';
 
 // Report 4xx/5xx pages as results instead of letting Crawlee treat them as failures and retry.
@@ -273,6 +273,8 @@ export class SiteCrawler {
             // Max pages caps the rows. Crawlee only counts the URLs it fetches, not the robots.txt-blocked ones listed too.
             if (reported.has(row.url) || reported.size >= options.maxPages) return;
             reported.add(row.url);
+            // Filled in here, not by the row builders: a row knows its URL, but only the queue knows how it got there.
+            row = { ...row, foundVia: foundVia.get(row.url) ?? '' };
             pages.push({ url: row.url, isHtml200: false, links: [], externalLinks: [], jsLinks: new Set(), signature: null, ...page });
             onPage(row, details);
         };
@@ -281,6 +283,11 @@ export class SiteCrawler {
          * (blocked by robots.txt): Crawlee's skip callback only says which URL it skipped.
          */
         const linkDepths = new Map<string, number>();
+        /**
+         * How each queued URL was first found. The first queuing wins, as in the request queue, which ignores a URL
+         * it already has.
+         */
+        const foundVia = new Map<string, FoundVia>();
 
         /** Fast HTML mode and the JS-mode HTTP fallback: per-request state filled in by got hooks. */
         const traces = new WeakMap<Request, RequestTrace>();
@@ -293,18 +300,23 @@ export class SiteCrawler {
 
         type AddRequests = (requests: { url: string; uniqueKey: string }[]) => Promise<unknown>;
         /**
-         * Queues same-hostname URLs found on `request`'s page. addRequests applies the depth, robots.txt and page
-         * limits. Not Crawlee's enqueueLinks: it would key the URLs its own way (see toRequest), and it drops a
-         * request whose redirect leaves the hostname before we can report that redirect.
+         * Queues same-hostname URLs found on `request`'s page, each with how it was found; for a URL found more than
+         * one way, the first entry counts. addRequests applies the depth, robots.txt and page limits. Not Crawlee's
+         * enqueueLinks: it would key the URLs its own way (see toRequest), and it drops a request whose redirect leaves
+         * the hostname before we can report that redirect.
          */
-        const queueUrls = async (request: Request, urls: string[], addRequests: AddRequests) => {
-            const unique = [...new Set(urls)];
-            for (const url of unique) if ((linkDepths.get(url) ?? Infinity) > request.crawlDepth + 1) linkDepths.set(url, request.crawlDepth + 1);
-            if (unique.length) await addRequests(unique.map(toRequest));
+        const queueUrls = async (request: Request, found: { url: string; via: FoundVia }[], addRequests: AddRequests) => {
+            const unique = new Map<string, FoundVia>();
+            for (const { url, via } of found) if (!unique.has(url)) unique.set(url, via);
+            for (const [url, via] of unique) {
+                if ((linkDepths.get(url) ?? Infinity) > request.crawlDepth + 1) linkDepths.set(url, request.crawlDepth + 1);
+                if (!foundVia.has(url)) foundVia.set(url, via);
+            }
+            if (unique.size) await addRequests([...unique.keys()].map(toRequest));
         };
         /** Queues a redirect target, if it's on the crawl's hostname. */
         const queueTarget = async (request: Request, target: string, addRequests: AddRequests) => {
-            if (new URL(target).hostname === new URL(request.url).hostname) await queueUrls(request, [target], addRequests);
+            if (new URL(target).hostname === new URL(request.url).hostname) await queueUrls(request, [{ url: target, via: 'Redirect' }], addRequests);
         };
 
         const shared = {
@@ -427,7 +439,12 @@ export class SiteCrawler {
                 },
                 linkDetails($, pageUrl, new Set([...jsInternal, ...jsExternal])),
             );
-            if (analysed) await queueUrls(request, links.internal, addRequests);
+            if (analysed) {
+                // <a href> links first: a URL that is also a canonical or hreflang target still counts as linked.
+                const pageHost = new URL(pageUrl).hostname;
+                const other = discoveredUrls($, pageUrl, headers).filter(({ url }) => new URL(url).hostname === pageHost);
+                await queueUrls(request, [...links.internal.map((url) => ({ url, via: 'Link' as const })), ...other], addRequests);
+            }
             if (redirectUrl) await queueTarget(request, redirectUrl, addRequests);
         };
 
@@ -688,6 +705,7 @@ export class SiteCrawler {
 
         try {
             const start = resolveUrl(options.startUrl, options.startUrl) ?? options.startUrl;
+            foundVia.set(start, 'Start URL');
             await this.crawler.run([toRequest(start)]);
         } finally {
             this.crawler = null;
@@ -753,6 +771,8 @@ function baseResult(request: RequestLike) {
         url: url.href,
         urlEncoded: url.href,
         depth: request.crawlDepth,
+        // Set by report(), which knows how the URL was queued.
+        foundVia: '' as const,
         // Directories only: '/a/b/' is 2, '/a/b' is 1 ('b' is the page).
         folderDepth: url.pathname.split('/').slice(1, -1).filter(Boolean).length,
         responseTimeMs: startedAt ? Date.now() - startedAt : null,

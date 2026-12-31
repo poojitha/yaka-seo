@@ -1,5 +1,5 @@
 import type { CheerioRoot } from 'crawlee';
-import type { AnchorKind, PageLink, PageResult, PostCrawlFields } from '@shared/types';
+import type { AnchorKind, FoundVia, PageLink, PageResult, PostCrawlFields } from '@shared/types';
 import { DESCRIPTION_FONT_PX, pixelWidth, TITLE_FONT_PX } from './pixel-width';
 
 /** Fields that don't come from the HTML and headers; the crawler fills these in. */
@@ -14,6 +14,7 @@ type ResponseFields =
     | 'httpVersion'
     | 'lastModified'
     | 'depth'
+    | 'foundVia'
     | 'folderDepth'
     | 'responseTimeMs'
     | 'crawlTimestamp'
@@ -357,18 +358,81 @@ function readabilityBand(score: number): string {
     return 'Very Hard';
 }
 
+/** The entries of an HTTP `Link` header (`<https://a/2>; rel="next", <...>; rel="alternate"; hreflang="de"`). */
+function linkHeaderEntries(header: string): { url: string; rels: string[]; params: string }[] {
+    return [...header.matchAll(/<([^>]*)>([^<]*)/g)].map(([, url, params]) => {
+        // Quoted, a rel can list several types; unquoted, it's one token, ended by the ',' before the next entry.
+        const rel = /;\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,]+))/i.exec(params);
+        return { url, rels: (rel?.[1] ?? rel?.[2] ?? '').toLowerCase().trim().split(/\s+/).filter(Boolean), params };
+    });
+}
+
+const hasParam = (params: string, name: string) => new RegExp(`;\\s*${name}\\s*=`, 'i').test(params);
+
 /**
  * First URL in an HTTP `Link` header whose rel includes `rel`, e.g. `<https://a/2>; rel="next"`. With `param`, only
  * an entry that also has that parameter counts (a mobile alternate is `rel="alternate"` with a `media`).
  */
 function linkHeaderUrl(header: string, rel: string, base: string, param?: string): string {
-    for (const [, url, params] of header.matchAll(/<([^>]*)>([^<]*)/g)) {
-        const rels = /;\s*rel\s*=\s*"?([^";]+)"?/i.exec(params)?.[1].toLowerCase().split(/\s+/) ?? [];
+    for (const { url, rels, params } of linkHeaderEntries(header)) {
         if (!rels.includes(rel)) continue;
-        if (param && !new RegExp(`;\\s*${param}\\s*=`, 'i').test(params)) continue;
+        if (param && !hasParam(params, param)) continue;
         return resolveUrl(url, base) ?? url;
     }
     return '';
+}
+
+/**
+ * What a `<link>` element or `Link` header entry points crawlers at, or null if it's nothing to crawl. An allow
+ * list: most other rels load a resource for the page (stylesheet, icon, preload), warm up a connection (preconnect),
+ * or name an alias or a service rather than a page to index (shortlink, search, pingback).
+ */
+function linkElementKind(rels: string[], hasAttr: (name: string) => boolean): FoundVia | null {
+    if (rels.includes('canonical')) return 'Canonical';
+    if (rels.includes('amphtml')) return 'AMP';
+    if (rels.some((r) => r === 'next' || r === 'prev' || r === 'previous')) return 'Pagination';
+    if (rels.includes('alternate')) {
+        if (rels.some((r) => r === 'stylesheet' || r === 'icon')) return null;
+        if (hasAttr('hreflang')) return 'Hreflang';
+        if (hasAttr('media')) return 'Mobile alternate';
+        // A feed or another format of the page (type="application/rss+xml").
+        return 'Link element';
+    }
+    if (rels.includes('author')) return 'Link element';
+    return null;
+}
+
+/**
+ * The http(s) URLs a page points crawlers at other than its `<a href>` links, each with how it does: `<link>`
+ * elements in `<head>` (canonical, hreflang, pagination, amphtml, mobile alternate, feeds and author pages; not
+ * resources such as stylesheets and icons), the same in the HTTP `Link` header, image map `<area href>`s and `<iframe src>`s.
+ * Absolute, without #fragment, in document order, any hostname. `headers` must have lower-case names.
+ */
+export function discoveredUrls($: CheerioRoot, pageUrl: string, headers: Record<string, string>): { url: string; via: FoundVia }[] {
+    const base = documentBase($, pageUrl);
+    const found: { url: string; via: FoundVia }[] = [];
+    const add = (href: string | undefined, resolveAgainst: string, via: FoundVia | null) => {
+        const url = href && via ? resolveUrl(href.trim(), resolveAgainst) : null;
+        if (url && /^https?:/.test(url)) found.push({ url, via: via! });
+    };
+    // As in extractSeo(), link elements only count in <head>. Only the first canonical is followed: that's the one
+    // extractSeo() reports, and search engines ignore conflicting ones.
+    let canonical = false;
+    for (const el of $('head link[href]').toArray()) {
+        const $el = $(el);
+        const rels = clean($el.attr('rel')).toLowerCase().split(' ').filter(Boolean);
+        const via = linkElementKind(rels, (name) => $el.attr(name) !== undefined);
+        if (via === 'Canonical' && canonical) continue;
+        if (via === 'Canonical') canonical = true;
+        add($el.attr('href'), base, via);
+    }
+    // A Link header's relative URLs resolve against the page itself: <base href> is part of the document.
+    for (const { url, rels, params } of linkHeaderEntries(headers['link'] ?? '')) {
+        add(url, pageUrl, linkElementKind(rels, (name) => hasParam(params, name)));
+    }
+    for (const el of $('area[href]').toArray()) add($(el).attr('href'), base, 'Image map');
+    for (const el of $('iframe[src], frame[src]').toArray()) add($(el).attr('src'), base, 'Iframe');
+    return found;
 }
 
 const round = (n: number) => Math.round(n * 1000) / 1000;

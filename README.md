@@ -29,6 +29,7 @@ Enter a URL and Yaka|SEO crawls the site. It records each page's status code, ti
 - **Respects robots.txt.** A disallowed URL is never requested, but it's listed as "Blocked by robots.txt" (non-indexable).
 - **Crawl limits:** max pages (blocked URLs count towards it), max depth and concurrency (threads).
 - **Stays on the start URL's hostname.**
+- **Finds URLs beyond `<a href>` links:** canonicals, hreflang alternates, rel next/prev, `amphtml` and mobile alternates (in `<head>` and the HTTP `Link` header), feeds and author pages linked with `<link>`, image map `<area>`s and `<iframe>`s. Stylesheets, icons and other resources aren't followed. The *Found via* column and a dashboard panel show how the crawler first found each URL.
 - **User-Agent setting:** a generated real-browser (Chrome) fingerprint (default), or a custom string.
 - **External link checking** (*Check external links*, on by default): after the crawl, each distinct external link target is requested once (HEAD, then GET if the HEAD fails or answers 4xx/5xx), at most 2 at a time per host, without following redirects. A URL its host's robots.txt disallows isn't requested and shows as "Blocked by robots.txt". Stop cancels the checks.
 - **Records 4xx/5xx pages and failures** as rows instead of silently dropping them. Bot-protection blocks and challenge pages (Akamai, Cloudflare) are flagged as **Blocked** instead of being reported as real pages.
@@ -419,7 +420,8 @@ ScreamingAI/
 | `httpVersion` | Protocol version: `1.1`, `2` or `3` |
 | `lastModified` | `Last-Modified` response header |
 | `cookies` | Names of cookies set by `Set-Cookie` headers |
-| `depth` | Clicks from the start URL |
+| `depth` | Clicks from the start URL (a canonical, hreflang or iframe URL counts as one click from its page) |
+| `foundVia` | How the crawler first found the URL: `Start URL`, `Link` (`<a href>`), `Redirect` (HTTP, refresh or JavaScript), `Canonical`, `Hreflang`, `Pagination` (rel next/prev), `AMP`, `Mobile alternate`, `Link element` (another `<link>`: a feed or author page), `Image map` or `Iframe`. A URL found several ways shows the first; on one page, `<a href>` links come first. |
 | `folderDepth` | Directories in the path: `/` and `/page` are 0, `/blog/post` is 1, `/blog/post/` is 2 |
 | `responseTimeMs` | Time from navigation start to handler (includes rendering and the render wait in JS mode) |
 | `crawlTimestamp` | When the page was processed (ISO 8601) |

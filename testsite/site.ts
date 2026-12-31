@@ -503,6 +503,36 @@ export const CASES: Case[] = [
     ),
     {
         section: 'links',
+        path: '/links/other-sources',
+        name: 'URLs found without links',
+        respond: page({
+            name: 'URLs found without links',
+            head: '<link rel="alternate" hreflang="de" href="/links/hreflang-de"><link rel="next" href="/links/page-2"><link rel="stylesheet" href="/links/style.css">',
+            body: '<iframe src="/links/framed" title="Framed page"></iframe>',
+        }),
+        fields: { foundVia: 'Link' },
+        note: 'Crawlers also follow hreflang, rel next/prev and iframe URLs (not stylesheets); the column says how each was found.',
+    },
+    ...(
+        [
+            ['/links/hreflang-de', 'Hreflang target', 'Hreflang'],
+            ['/links/page-2', 'Pagination target', 'Pagination'],
+            ['/links/framed', 'Iframe target', 'Iframe'],
+        ] as const
+    ).map(
+        ([path, name, foundVia]): Case => ({
+            section: 'links',
+            path,
+            name,
+            respond: page({ name }),
+            listed: 'none',
+            // No <a href> points here, so it has no inlinks.
+            filters: ['weak-inlinks'],
+            fields: { foundVia },
+        }),
+    ),
+    {
+        section: 'links',
         path: '/links/js-links',
         name: 'Links added by JS',
         respond: page({
